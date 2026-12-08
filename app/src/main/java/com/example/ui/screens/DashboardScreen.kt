@@ -25,9 +25,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DirectionsBike
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Pause
@@ -448,7 +448,7 @@ fun DashboardScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
           ) {
             Icon(
-              Icons.Default.DirectionsBike,
+              Icons.AutoMirrored.Filled.DirectionsBike,
               contentDescription = null,
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
