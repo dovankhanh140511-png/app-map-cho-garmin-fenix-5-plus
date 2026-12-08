@@ -72,7 +72,7 @@ jobs:
             -w /workspace \
             --entrypoint bash \
             ghcr.io/matco/connectiq-tester:latest \
-            -lc "monkeyc -d fenix5plus -f garmin_app/monkey.jungle -o garmin-fenix5plus.prg -y developer_key.der -w"
+            -lc "monkeyc -d fenix5plus -f garmin_app/monkey.jungle -o NavigationIQ-fenix5plus.prg -y developer_key.der -w"
 
       - name: Compute next semantic release tag
         id: next_tag
@@ -96,4 +96,4 @@ jobs:
           generate_release_notes: true
           files: |
             android-navigation-iq.apk
-            garmin-fenix5plus.prg
+            NavigationIQ-fenix5plus.prg
