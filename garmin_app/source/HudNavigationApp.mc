@@ -57,7 +57,7 @@ class HudNavigationApp extends Application.AppBase {
     }
 
     function sendCommandToPhone(cmdStr as String) as Void {
-        var payload = { "cmd" => cmdStr } as Dictionary<Object, Object>;
+        var payload = { "cmd" => cmdStr };
         Communications.transmit(payload, null, new CommTxListener());
     }
 }
