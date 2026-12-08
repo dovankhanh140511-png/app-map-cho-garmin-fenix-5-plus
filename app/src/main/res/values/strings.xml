@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">fēnix HUD</string>
+    <string name="notification_listener_label">fēnix HUD Maps Bridge</string>
+    <string name="nav_service_channel_name">fēnix HUD Navigation</string>
+    <string name="nav_service_channel_desc">Active telemetry &amp; Connect IQ transmission for Garmin fēnix 5 Plus</string>
+    <string name="nav_service_title">fēnix HUD đang chạy nền</string>
+    <string name="nav_service_text">Đang đồng bộ chỉ đường sang Garmin fēnix 5 Plus</string>
+</resources>

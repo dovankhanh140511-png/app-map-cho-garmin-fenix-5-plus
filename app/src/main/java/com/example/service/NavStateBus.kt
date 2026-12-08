@@ -1,0 +1,343 @@
+package com.example.service
+
+import android.app.PendingIntent
+import android.content.Context
+import com.example.data.garmin.ConnectIqBridge
+import com.example.data.local.AppDatabase
+import com.example.data.local.SettingsDataStore
+import com.example.data.local.TripHistoryRepository
+import com.example.data.network.OverpassEngine
+import com.example.data.network.SimulatedRoadGenerator
+import com.example.data.network.VectorMapProjector
+import com.example.domain.model.HudSettings
+import com.example.domain.model.HudStyle
+import com.example.domain.model.ManeuverType
+import com.example.domain.model.NavTelemetry
+import com.example.domain.model.SimScenario
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Process-level coordinator connecting MapsNotificationListenerService, HudNavigationService,
+ * ConnectIqBridge, and the Jetpack Compose UI.
+ */
+object NavStateBus {
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  @Volatile private var initialized = false
+  lateinit var settingsStore: SettingsDataStore
+    private set
+  lateinit var tripRepository: TripHistoryRepository
+    private set
+  lateinit var connectIqBridge: ConnectIqBridge
+    private set
+  val overpassEngine = OverpassEngine()
+
+  private val _settings = MutableStateFlow(HudSettings())
+  val settings: StateFlow<HudSettings> = _settings.asStateFlow()
+
+  private val _telemetry = MutableStateFlow(createInitialSimTelemetry(SimScenario.URBAN_RIGHT, HudSettings()))
+  val telemetry: StateFlow<NavTelemetry> = _telemetry.asStateFlow()
+
+  private val _isLiveTrackingActive = MutableStateFlow(false)
+  val isLiveTrackingActive: StateFlow<Boolean> = _isLiveTrackingActive.asStateFlow()
+
+  @Volatile var pendingContinueIntent: PendingIntent? = null
+
+  fun ensureInitialized(context: Context) {
+    if (initialized) return
+    synchronized(this) {
+      if (initialized) return
+      val appCtx = context.applicationContext
+      settingsStore = SettingsDataStore(appCtx)
+      tripRepository = TripHistoryRepository(AppDatabase.getInstance(appCtx).tripHistoryDao())
+      connectIqBridge = ConnectIqBridge(appCtx).apply {
+        onWatchCommand = { cmd -> handleWatchCommand(cmd) }
+        initialize()
+      }
+      scope.launch {
+        settingsStore.settingsFlow.collect { loaded ->
+          _settings.value = loaded
+          // Re-project simulated roads smoothly whenever zoom radius or settings change
+          val current = _telemetry.value
+          if (current.isSimulated && current.activeScenario != null) {
+            applySimulatedScenario(current.activeScenario, loaded, current.distanceToTurnMeters, current.bearingDeg, current.speedKmh)
+          }
+        }
+      }
+      initialized = true
+    }
+  }
+
+  fun updateMapsNotificationData(
+    maneuver: ManeuverType,
+    distanceMeters: Int,
+    distanceText: String,
+    streetName: String,
+    remainingDistanceText: String,
+    etaText: String,
+    continueIntent: PendingIntent?,
+  ) {
+    pendingContinueIntent = continueIntent
+    _telemetry.update { cur ->
+      cur.copy(
+        maneuver = maneuver,
+        distanceToTurnMeters = distanceMeters,
+        distanceText = distanceText,
+        streetName = streetName,
+        remainingDistanceText = remainingDistanceText,
+        etaText = etaText,
+        isSimulated = false,
+        activeScenario = null,
+        hasNextLegPrompt = continueIntent != null,
+        timestampMs = System.currentTimeMillis(),
+      )
+    }
+    pushToWatch()
+  }
+
+  fun updateGpsAndRoads(
+    lat: Double,
+    lon: Double,
+    speedKmh: Int,
+    bearingDeg: Float,
+  ) {
+    scope.launch(Dispatchers.Default) {
+      val radius = _settings.value.mapZoomRadiusMeters
+      val roadsResult = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = radius + 120)
+      val projected =
+        roadsResult.getOrNull()?.let { roads ->
+          VectorMapProjector.projectRoadsHeadingUp(
+            roads = roads,
+            centerLat = lat,
+            centerLon = lon,
+            bearingDeg = bearingDeg,
+            radiusMeters = radius,
+          )
+        } ?: _telemetry.value.vectorRoads
+
+      _telemetry.update { cur ->
+        cur.copy(
+          latitude = lat,
+          longitude = lon,
+          speedKmh = speedKmh,
+          bearingDeg = bearingDeg,
+          vectorRoads = projected,
+          timestampMs = System.currentTimeMillis(),
+        )
+      }
+      pushToWatch()
+    }
+  }
+
+  fun setLiveTrackingActive(active: Boolean) {
+    _isLiveTrackingActive.value = active
+  }
+
+  fun selectSimScenario(scenario: SimScenario) {
+    val s = _settings.value
+    val next = createInitialSimTelemetry(scenario, s)
+    _telemetry.value = next
+    pushToWatch()
+  }
+
+  fun stepSimulationTick() {
+    val cur = _telemetry.value
+    val scenario = cur.activeScenario ?: return
+    val s = _settings.value
+    val nextDist =
+      when (scenario) {
+        SimScenario.ARRIVED -> 0
+        else -> {
+          val dec = (cur.speedKmh * 1000 / 3600).coerceAtLeast(5)
+          val candidate = cur.distanceToTurnMeters - dec
+          if (candidate <= 10) {
+            SimulatedRoadGenerator.scenarioBaseTelemetry(scenario, s.mapZoomRadiusMeters).second
+          } else {
+            candidate
+          }
+        }
+      }
+    val nextBearing =
+      when (scenario) {
+        SimScenario.ROUNDABOUT -> (cur.bearingDeg + 6f) % 360f
+        SimScenario.URBAN_RIGHT -> if (nextDist < 35) 18f else 0f
+        else -> 0f
+      }
+    applySimulatedScenario(scenario, s, nextDist, nextBearing, cur.speedKmh)
+    pushToWatch()
+  }
+
+  fun pushToWatch() {
+    if (!initialized) return
+    connectIqBridge.sendTelemetryPacket(_telemetry.value, _settings.value)
+  }
+
+  fun triggerContinueNextLeg(): Boolean {
+    val intent = pendingContinueIntent ?: return false
+    return try {
+      intent.send()
+      pendingContinueIntent = null
+      _telemetry.update { it.copy(hasNextLegPrompt = false) }
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun handleWatchCommand(cmd: String) {
+    when (cmd) {
+      "next_leg" -> triggerContinueNextLeg()
+      "cycle_zoom" -> {
+        scope.launch {
+          settingsStore.updateSettings { cur ->
+            val nextRadius =
+              when {
+                cur.mapZoomRadiusMeters < 150 -> 150
+                cur.mapZoomRadiusMeters < 200 -> 200
+                cur.mapZoomRadiusMeters < 250 -> 250
+                cur.mapZoomRadiusMeters < 300 -> 300
+                else -> 100
+              }
+            cur.copy(mapZoomRadiusMeters = nextRadius)
+          }
+          pushToWatch()
+        }
+      }
+      "cycle_hud" -> {
+        scope.launch {
+          settingsStore.updateSettings { cur ->
+            val nextStyle = HudStyle.fromId((cur.hudStyle.id + 1) % HudStyle.entries.size)
+            cur.copy(hudStyle = nextStyle)
+          }
+          pushToWatch()
+        }
+      }
+    }
+  }
+
+  private fun applySimulatedScenario(
+    scenario: SimScenario,
+    settings: HudSettings,
+    distanceMeters: Int,
+    bearingDeg: Float,
+    speedKmh: Int,
+  ) {
+    val baseLat = 10.7745
+    val baseLon = 106.7034
+    val roads = SimulatedRoadGenerator.buildScenarioRoads(scenario, baseLat, baseLon, distanceMeters)
+    val projected =
+      VectorMapProjector.projectRoadsHeadingUp(
+        roads = roads,
+        centerLat = baseLat,
+        centerLon = baseLon,
+        bearingDeg = bearingDeg,
+        radiusMeters = settings.mapZoomRadiusMeters,
+      )
+    val (maneuver, _) = SimulatedRoadGenerator.scenarioBaseTelemetry(scenario, settings.mapZoomRadiusMeters)
+    val street =
+      when (scenario) {
+        SimScenario.URBAN_RIGHT -> "Lê Lợi → Nguyễn Huệ"
+        SimScenario.HIGHWAY_STRAIGHT -> "Đại lộ Võ Văn Kiệt"
+        SimScenario.ROUNDABOUT -> "Vòng xoay Quách Thị Trang"
+        SimScenario.ARRIVED -> "Bến Thành (Đích đến)"
+      }
+    val distTxt =
+      if (distanceMeters >= 1000) String.format("%.1f km", distanceMeters / 1000.0)
+      else "$distanceMeters m"
+
+    _telemetry.update {
+      it.copy(
+        maneuver = maneuver,
+        distanceToTurnMeters = distanceMeters,
+        distanceText = distTxt,
+        streetName = street,
+        remainingDistanceText =
+          when (scenario) {
+            SimScenario.URBAN_RIGHT -> "2.8 km"
+            SimScenario.HIGHWAY_STRAIGHT -> "6.5 km"
+            SimScenario.ROUNDABOUT -> "1.4 km"
+            SimScenario.ARRIVED -> "0 m"
+          },
+        etaText = if (scenario == SimScenario.ARRIVED) "Đã đến" else "17:45",
+        progressFraction =
+          when (scenario) {
+            SimScenario.URBAN_RIGHT -> 0.45f
+            SimScenario.HIGHWAY_STRAIGHT -> 0.28f
+            SimScenario.ROUNDABOUT -> 0.74f
+            SimScenario.ARRIVED -> 1.0f
+          },
+        speedKmh = speedKmh,
+        bearingDeg = bearingDeg,
+        isSimulated = true,
+        activeScenario = scenario,
+        vectorRoads = projected,
+        timestampMs = System.currentTimeMillis(),
+      )
+    }
+  }
+
+  private fun createInitialSimTelemetry(scenario: SimScenario, settings: HudSettings): NavTelemetry {
+    val baseLat = 10.7745
+    val baseLon = 106.7034
+    val (maneuver, dist) = SimulatedRoadGenerator.scenarioBaseTelemetry(scenario, settings.mapZoomRadiusMeters)
+    val speed =
+      when (scenario) {
+        SimScenario.URBAN_RIGHT -> 24
+        SimScenario.HIGHWAY_STRAIGHT -> 42
+        SimScenario.ROUNDABOUT -> 18
+        SimScenario.ARRIVED -> 0
+      }
+    val bearing = if (scenario == SimScenario.ROUNDABOUT) 18f else 0f
+    val roads = SimulatedRoadGenerator.buildScenarioRoads(scenario, baseLat, baseLon, dist)
+    val projected =
+      VectorMapProjector.projectRoadsHeadingUp(
+        roads = roads,
+        centerLat = baseLat,
+        centerLon = baseLon,
+        bearingDeg = bearing,
+        radiusMeters = settings.mapZoomRadiusMeters,
+      )
+    return NavTelemetry(
+      maneuver = maneuver,
+      distanceToTurnMeters = dist,
+      distanceText = if (dist >= 1000) String.format("%.1f km", dist / 1000.0) else "$dist m",
+      streetName =
+        when (scenario) {
+          SimScenario.URBAN_RIGHT -> "Lê Lợi → Nguyễn Huệ"
+          SimScenario.HIGHWAY_STRAIGHT -> "Đại lộ Võ Văn Kiệt"
+          SimScenario.ROUNDABOUT -> "Vòng xoay Quách Thị Trang"
+          SimScenario.ARRIVED -> "Bến Thành (Đích đến)"
+        },
+      remainingDistanceText =
+        when (scenario) {
+          SimScenario.URBAN_RIGHT -> "2.8 km"
+          SimScenario.HIGHWAY_STRAIGHT -> "6.5 km"
+          SimScenario.ROUNDABOUT -> "1.4 km"
+          SimScenario.ARRIVED -> "0 m"
+        },
+      etaText = if (scenario == SimScenario.ARRIVED) "Đã đến" else "17:45",
+      progressFraction =
+        when (scenario) {
+          SimScenario.URBAN_RIGHT -> 0.45f
+          SimScenario.HIGHWAY_STRAIGHT -> 0.28f
+          SimScenario.ROUNDABOUT -> 0.74f
+          SimScenario.ARRIVED -> 1.0f
+        },
+      speedKmh = speed,
+      bearingDeg = bearing,
+      latitude = baseLat,
+      longitude = baseLon,
+      isSimulated = true,
+      activeScenario = scenario,
+      hasNextLegPrompt = scenario == SimScenario.ARRIVED,
+      vectorRoads = projected,
+    )
+  }
+}

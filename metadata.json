@@ -1,0 +1,6 @@
+{
+  "name": "fēnix HUD",
+  "description": "E-bike turn-by-turn HUD and vector street map companion for Garmin fēnix 5 Plus",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

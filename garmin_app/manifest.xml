@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<iq:manifest xmlns:iq="http://www.garmin.com/xml/connectiq" version="3">
+    <iq:application entry="HudNavigationApp"
+        id="a7f3c9105b424e8a9c1d7e4b2a10f501"
+        launcherIcon="@Drawables.LauncherIcon"
+        minSdkVersion="3.1.0"
+        name="@Strings.AppName"
+        type="watch-app"
+        version="1.0.0">
+        <iq:products>
+            <iq:product id="fenix5plus"/>
+        </iq:products>
+        <iq:permissions>
+            <iq:uses-permission id="Communications"/>
+            <iq:uses-permission id="UserProfile"/>
+        </iq:permissions>
+        <iq:languages>
+            <iq:language>eng</iq:language>
+            <iq:language>vie</iq:language>
+        </iq:languages>
+    </iq:application>
+</iq:manifest>
