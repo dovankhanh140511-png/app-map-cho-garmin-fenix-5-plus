@@ -1,61 +1,63 @@
-using Toybox.Application;
-using Toybox.Communications;
-using Toybox.WatchUi;
+import Toybox.Application;
+import Toybox.Communications;
+import Toybox.Lang;
+import Toybox.WatchUi;
 
 class CommTxListener extends Communications.ConnectionListener {
     function initialize() {
         ConnectionListener.initialize();
     }
 
-    function onComplete() {
+    function onComplete() as Void {
     }
 
-    function onError() {
+    function onError() as Void {
     }
 }
 
 class HudNavigationApp extends Application.AppBase {
-    hidden var mView;
-    hidden var mDelegate;
+    hidden var mView as HudNavigationView?;
+    hidden var mDelegate as HudInputDelegate?;
 
     function initialize() {
         AppBase.initialize();
     }
 
-    function onStart(state) {
+    function onStart(state as Dictionary?) as Void {
         Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
     }
 
-    function onStop(state) {
+    function onStop(state as Dictionary?) as Void {
     }
 
-    function getInitialView() {
-        mView = new HudNavigationView();
-        mDelegate = new HudInputDelegate(self, mView);
-        return [ mView, mDelegate ];
+    function getInitialView() as [Views] or [Views, InputDelegates] {
+        var view = new HudNavigationView();
+        var delegate = new HudInputDelegate(self, view);
+        mView = view;
+        mDelegate = delegate;
+        return [ view, delegate ];
     }
 
-    function onPhoneMessage(msg) {
-        if (msg == null || msg.data == null) {
-            return;
-        }
+    function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {
         var data = msg.data;
-        if (data instanceof Toybox.Lang.Dictionary) {
-            if (data.hasKey("cmd")) {
-                var cmd = data["cmd"];
-                if ("ping".equals(cmd)) {
+        if (data instanceof Dictionary) {
+            var dict = data as Dictionary;
+            if (dict.hasKey("cmd")) {
+                var cmd = dict["cmd"];
+                if (cmd instanceof String && cmd.equals("ping")) {
                     sendCommandToPhone("pong");
                     return;
                 }
             }
-            if (mView != null) {
-                mView.updateFromPhone(data);
+            var view = mView;
+            if (view != null) {
+                view.updateFromPhone(dict);
             }
         }
     }
 
-    function sendCommandToPhone(cmdStr) {
-        var payload = { "cmd" => cmdStr };
+    function sendCommandToPhone(cmdStr as String) as Void {
+        var payload = { "cmd" => cmdStr } as Dictionary<Object, Object>;
         Communications.transmit(payload, null, new CommTxListener());
     }
 }

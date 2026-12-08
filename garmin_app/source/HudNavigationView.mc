@@ -1,35 +1,36 @@
-using Toybox.Attention;
-using Toybox.Graphics;
-using Toybox.WatchUi;
+import Toybox.Attention;
+import Toybox.Graphics;
+import Toybox.Lang;
+import Toybox.WatchUi;
 
 class HudNavigationView extends WatchUi.View {
     // Telemetry state
-    hidden var mManeuver = 0;
-    hidden var mDistMeters = 150;
-    hidden var mLastDistMeters = 9999;
-    hidden var mDistText = "150m";
-    hidden var mStreet = "Ready";
-    hidden var mSpeed = 0;
-    hidden var mSpeedUnit = 0;
-    hidden var mProgress = 0;
+    hidden var mManeuver as Number = 0;
+    hidden var mDistMeters as Number = 150;
+    hidden var mLastDistMeters as Number = 9999;
+    hidden var mDistText as String = "150m";
+    hidden var mStreet as String = "Ready";
+    hidden var mSpeed as Number = 0;
+    hidden var mSpeedUnit as Number = 0;
+    hidden var mProgress as Number = 0;
 
     // Display settings synced from Android Watch Studio
-    hidden var mHudStyle = 0;
-    hidden var mColorTheme = 0;
-    hidden var mTextPreset = 0;
-    hidden var mShowMap = 1;
-    hidden var mShowSpeed = 1;
-    hidden var mVibLevel = 2;
-    hidden var mVibFar = 100;
-    hidden var mVibNear = 30;
-    hidden var mZoomRadius = 200;
+    hidden var mHudStyle as Number = 0;
+    hidden var mColorTheme as Number = 0;
+    hidden var mTextPreset as Number = 0;
+    hidden var mShowMap as Number = 1;
+    hidden var mShowSpeed as Number = 1;
+    hidden var mVibLevel as Number = 2;
+    hidden var mVibFar as Number = 100;
+    hidden var mVibNear as Number = 30;
+    hidden var mZoomRadius as Number = 200;
 
     // Flat vector segments [x1, y1, x2, y2, ...] (up to 18 segments = 72 ints)
-    hidden var mRoads = null;
+    hidden var mRoads as Array<Number>? = null;
 
     // Vibration hysteresis flags
-    hidden var mVibratedFar = false;
-    hidden var mVibratedNear = false;
+    hidden var mVibratedFar as Boolean = false;
+    hidden var mVibratedNear as Boolean = false;
 
     // Pre-allocated vehicle chevron polygons to minimize GC in onUpdate
     hidden var mCarPoly;
@@ -41,35 +42,36 @@ class HudNavigationView extends WatchUi.View {
         mCarPoly90 = [ [87, 120], [67, 129], [72, 120], [67, 111] ];
     }
 
-    function updateFromPhone(data) {
-        if (data.hasKey("m")) { mManeuver = data["m"]; }
-        if (data.hasKey("d")) { mDistMeters = data["d"]; }
-        if (data.hasKey("dt")) { mDistText = data["dt"]; }
-        if (data.hasKey("st")) { mStreet = data["st"]; }
-        if (data.hasKey("sp")) { mSpeed = data["sp"]; }
-        if (data.hasKey("su")) { mSpeedUnit = data["su"]; }
-        if (data.hasKey("pr")) { mProgress = data["pr"]; }
-        if (data.hasKey("hs")) { mHudStyle = data["hs"]; }
-        if (data.hasKey("ct")) { mColorTheme = data["ct"]; }
-        if (data.hasKey("tp")) { mTextPreset = data["tp"]; }
-        if (data.hasKey("sm")) { mShowMap = data["sm"]; }
-        if (data.hasKey("ss")) { mShowSpeed = data["ss"]; }
-        if (data.hasKey("vl")) { mVibLevel = data["vl"]; }
-        if (data.hasKey("vf")) { mVibFar = data["vf"]; }
-        if (data.hasKey("vn")) { mVibNear = data["vn"]; }
-        if (data.hasKey("zm")) { mZoomRadius = data["zm"]; }
-        if (data.hasKey("rd")) { mRoads = data["rd"]; }
+    function updateFromPhone(data as Dictionary) as Void {
+        var v = null;
+        v = data["m"]; if (v instanceof Number) { mManeuver = v; }
+        v = data["d"]; if (v instanceof Number) { mDistMeters = v; }
+        v = data["dt"]; if (v instanceof String) { mDistText = v; }
+        v = data["st"]; if (v instanceof String) { mStreet = v; }
+        v = data["sp"]; if (v instanceof Number) { mSpeed = v; }
+        v = data["su"]; if (v instanceof Number) { mSpeedUnit = v; }
+        v = data["pr"]; if (v instanceof Number) { mProgress = v; }
+        v = data["hs"]; if (v instanceof Number) { mHudStyle = v; }
+        v = data["ct"]; if (v instanceof Number) { mColorTheme = v; }
+        v = data["tp"]; if (v instanceof Number) { mTextPreset = v; }
+        v = data["sm"]; if (v instanceof Number) { mShowMap = v; }
+        v = data["ss"]; if (v instanceof Number) { mShowSpeed = v; }
+        v = data["vl"]; if (v instanceof Number) { mVibLevel = v; }
+        v = data["vf"]; if (v instanceof Number) { mVibFar = v; }
+        v = data["vn"]; if (v instanceof Number) { mVibNear = v; }
+        v = data["zm"]; if (v instanceof Number) { mZoomRadius = v; }
+        v = data["rd"]; if (v instanceof Array) { mRoads = v as Array<Number>; }
 
         checkTurnVibration();
         WatchUi.requestUpdate();
     }
 
-    function cycleHudStyleLocal() {
+    function cycleHudStyleLocal() as Void {
         mHudStyle = (mHudStyle + 1) % 4;
         WatchUi.requestUpdate();
     }
 
-    hidden function checkTurnVibration() {
+    hidden function checkTurnVibration() as Void {
         if (mDistMeters > mLastDistMeters + 35) {
             mVibratedFar = false;
             mVibratedNear = false;
@@ -97,7 +99,7 @@ class HudNavigationView extends WatchUi.View {
         }
     }
 
-    function onUpdate(dc) {
+    function onUpdate(dc as Graphics.Dc) as Void {
         var bgColor = Graphics.COLOR_BLACK;
         var roadColor = Graphics.COLOR_DK_GRAY;
         var arrowColor = Graphics.COLOR_YELLOW;
@@ -125,19 +127,20 @@ class HudNavigationView extends WatchUi.View {
         dc.clear();
 
         var isRot90 = (mHudStyle == 3);
-        var drawMap = (mShowMap == 1 && mHudStyle != 2 && mRoads != null);
+        var roads = mRoads;
+        var drawMap = (mShowMap == 1 && mHudStyle != 2 && roads != null);
 
         // 1. Vector street segments (zero trigonometry in onUpdate)
-        if (drawMap) {
+        if (drawMap && roads != null) {
             dc.setColor(roadColor, Graphics.COLOR_TRANSPARENT);
             dc.setPenWidth(3);
-            var n = mRoads.size();
+            var n = roads.size();
             var i = 0;
             while (i + 3 < n) {
-                var x1 = mRoads[i];
-                var y1 = mRoads[i + 1];
-                var x2 = mRoads[i + 2];
-                var y2 = mRoads[i + 3];
+                var x1 = roads[i];
+                var y1 = roads[i + 1];
+                var x2 = roads[i + 2];
+                var y2 = roads[i + 3];
                 if (isRot90) {
                     dc.drawLine(240 - y1, x1, 240 - y2, x2);
                 } else {
@@ -231,7 +234,7 @@ class HudNavigationView extends WatchUi.View {
         }
     }
 
-    hidden function drawManeuverArrow(dc, m, cx, cy, s) {
+    hidden function drawManeuverArrow(dc as Graphics.Dc, m as Number, cx as Number, cy as Number, s as Number) as Void {
         if (m == 1) {
             // Right turn polygon
             var hs = s / 2;

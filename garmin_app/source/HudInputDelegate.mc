@@ -1,40 +1,44 @@
-using Toybox.WatchUi;
+import Toybox.Lang;
+import Toybox.WatchUi;
 
 class HudInputDelegate extends WatchUi.BehaviorDelegate {
-    hidden var mApp;
-    hidden var mView;
+    hidden var mApp as HudNavigationApp?;
+    hidden var mView as HudNavigationView?;
 
-    function initialize(app, view) {
+    function initialize(app as HudNavigationApp?, view as HudNavigationView?) {
         BehaviorDelegate.initialize();
         mApp = app;
         mView = view;
     }
 
-    function onSelect() {
-        if (mApp != null) {
-            mApp.sendCommandToPhone("next_leg");
+    function onSelect() as Boolean {
+        var app = mApp;
+        if (app != null) {
+            app.sendCommandToPhone("next_leg");
         }
         return true;
     }
 
-    function onKey(keyEvent) {
+    function onKey(keyEvent as WatchUi.KeyEvent) as Boolean {
         var key = keyEvent.getKey();
+        var app = mApp;
+        var view = mView;
         if (key == WatchUi.KEY_UP) {
-            if (mApp != null) {
-                mApp.sendCommandToPhone("cycle_zoom");
+            if (app != null) {
+                app.sendCommandToPhone("cycle_zoom");
             }
             return true;
         } else if (key == WatchUi.KEY_DOWN) {
-            if (mView != null) {
-                mView.cycleHudStyleLocal();
+            if (view != null) {
+                view.cycleHudStyleLocal();
             }
-            if (mApp != null) {
-                mApp.sendCommandToPhone("cycle_hud");
+            if (app != null) {
+                app.sendCommandToPhone("cycle_hud");
             }
             return true;
         } else if (key == WatchUi.KEY_MENU) {
-            if (mApp != null) {
-                mApp.sendCommandToPhone("ping");
+            if (app != null) {
+                app.sendCommandToPhone("ping");
             }
             return true;
         }
