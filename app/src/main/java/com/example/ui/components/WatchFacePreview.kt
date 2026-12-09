@@ -2,13 +2,28 @@ package com.example.ui.components
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -22,6 +37,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
@@ -32,10 +48,12 @@ import com.example.domain.model.ManeuverType
 import com.example.domain.model.NavTelemetry
 import com.example.domain.model.SpeedUnit
 import com.example.domain.model.TextPreset
+import com.example.domain.model.VectorSegment
 import com.example.domain.model.WatchColorTheme
 import com.example.domain.util.HudPacketCodec
 import com.example.domain.util.VietnameseTextUtils
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 private data class WatchPalette(
@@ -47,6 +65,11 @@ private data class WatchPalette(
   val textMuted: Color,
   val speedBg: Color,
   val accent: Color,
+)
+
+private data class SegmentPair(
+  val from: VectorSegment?,
+  val to: VectorSegment,
 )
 
 private fun paletteFor(theme: WatchColorTheme): WatchPalette =
@@ -86,6 +109,38 @@ private fun paletteFor(theme: WatchColorTheme): WatchPalette =
       )
   }
 
+private fun pairRoadSegments(
+  previous: List<VectorSegment>,
+  current: List<VectorSegment>,
+): List<SegmentPair> {
+  if (previous.isEmpty()) return current.map { SegmentPair(null, it) }
+  val usedPrev = BooleanArray(previous.size)
+  return current.map { target ->
+    val tMidX = (target.x1 + target.x2) * 0.5f
+    val tMidY = (target.y1 + target.y2) * 0.5f
+    var bestIdx = -1
+    var bestDist = 58f
+    for (i in previous.indices) {
+      if (usedPrev[i]) continue
+      val cand = previous[i]
+      if (cand.isPrimary != target.isPrimary) continue
+      val cMidX = (cand.x1 + cand.x2) * 0.5f
+      val cMidY = (cand.y1 + cand.y2) * 0.5f
+      val d = hypot(tMidX - cMidX, tMidY - cMidY)
+      if (d < bestDist) {
+        bestDist = d
+        bestIdx = i
+      }
+    }
+    if (bestIdx >= 0) {
+      usedPrev[bestIdx] = true
+      SegmentPair(previous[bestIdx], target)
+    } else {
+      SegmentPair(null, target)
+    }
+  }
+}
+
 @Composable
 fun FenixWatchPreview(
   telemetry: NavTelemetry,
@@ -94,28 +149,120 @@ fun FenixWatchPreview(
 ) {
   val palette = remember(settings.colorTheme) { paletteFor(settings.colorTheme) }
 
+  // Google-Maps-like 60fps road interpolation between 1Hz GPS/sim packets
+  var previousRoads by remember { mutableStateOf<List<VectorSegment>>(emptyList()) }
+  var renderedTargetRoads by remember { mutableStateOf(telemetry.vectorRoads) }
+  var lastScenario by remember { mutableStateOf(telemetry.activeScenario) }
+  val roadTransition = remember { Animatable(1f) }
+
+  LaunchedEffect(telemetry.vectorRoads, telemetry.timestampMs) {
+    val scenarioChanged = telemetry.activeScenario != lastScenario
+    previousRoads = renderedTargetRoads
+    renderedTargetRoads = telemetry.vectorRoads
+    lastScenario = telemetry.activeScenario
+    roadTransition.snapTo(0f)
+    roadTransition.animateTo(
+      targetValue = 1f,
+      animationSpec =
+        if (scenarioChanged) tween(durationMillis = 420, easing = FastOutSlowInEasing)
+        else tween(durationMillis = 920, easing = LinearEasing),
+    )
+  }
+
+  val pairedSegments =
+    remember(previousRoads, renderedTargetRoads) {
+      pairRoadSegments(previousRoads, renderedTargetRoads)
+    }
+
+  // Smoothly animated HUD rotation (Handlebar 90 deg), trip progress, distance & speed
+  val animatedHudRotation by
+    animateFloatAsState(
+      targetValue = if (settings.hudStyle == HudStyle.HANDLEBAR_90) 90f else 0f,
+      animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f),
+      label = "hud_rotation",
+    )
+
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = telemetry.progressFraction.coerceIn(0f, 1f),
+      animationSpec = tween(durationMillis = 800, easing = FastOutSlowInEasing),
+      label = "trip_progress",
+    )
+
+  val animatedDistanceMeters by
+    animateIntAsState(
+      targetValue = telemetry.distanceToTurnMeters,
+      animationSpec = tween(durationMillis = 880, easing = LinearEasing),
+      label = "distance_meters",
+    )
+
+  val targetDisplaySpeed = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
+  val animatedSpeed by
+    animateIntAsState(
+      targetValue = targetDisplaySpeed,
+      animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+      label = "speed_readout",
+    )
+
+  // Maneuver arrow smooth pop-in & subtle turn lean
+  val arrowPop = remember { Animatable(1f) }
+  LaunchedEffect(telemetry.maneuver) {
+    arrowPop.snapTo(0.76f)
+    arrowPop.animateTo(1f, animationSpec = spring(dampingRatio = 0.62f, stiffness = 380f))
+  }
+
+  val infiniteTransition = rememberInfiniteTransition(label = "nav_pulse")
+  val navBeamPulse by
+    infiniteTransition.animateFloat(
+      initialValue = 0.88f,
+      targetValue = 1.14f,
+      animationSpec =
+        infiniteRepeatable(
+          animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "nav_beam_pulse",
+    )
+
+  // Subtle chevron sway reflecting bearing changes like Google Maps camera follow
+  val chevronLean by
+    animateFloatAsState(
+      targetValue =
+        when (telemetry.maneuver) {
+          ManeuverType.RIGHT, ManeuverType.SLIGHT_RIGHT -> 5f
+          ManeuverType.LEFT, ManeuverType.SLIGHT_LEFT -> -5f
+          else -> 0f
+        },
+      animationSpec = spring(dampingRatio = 0.7f, stiffness = 240f),
+      label = "chevron_lean",
+    )
+
   Box(
-    modifier = modifier.sizeIn(maxWidth = 310.dp, maxHeight = 310.dp).aspectRatio(1f).testTag("watch_preview_canvas"),
+    modifier =
+      modifier
+        .sizeIn(maxWidth = 310.dp, maxHeight = 310.dp)
+        .aspectRatio(1f)
+        .testTag("watch_preview_canvas"),
     contentAlignment = Alignment.Center,
   ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
       val outerRadius = size.minDimension * 0.46f
       val center = Offset(size.width / 2f, size.height / 2f)
       val screenRadius = outerRadius * 0.80f
-      val scale = (screenRadius * 2f) / 240f
+      val scaleFactor = (screenRadius * 2f) / 240f
 
       // Draw 5 physical Garmin fēnix 5 Plus buttons on the bezel perimeter
       val buttonAnglesDeg = listOf(-150.0, -180.0, 150.0, -30.0, 30.0)
       for (deg in buttonAnglesDeg) {
         val rad = Math.toRadians(deg)
-        val bx = center.x + (outerRadius + 4f * scale) * cos(rad).toFloat()
-        val by = center.y + (outerRadius + 4f * scale) * sin(rad).toFloat()
+        val bx = center.x + (outerRadius + 4f * scaleFactor) * cos(rad).toFloat()
+        val by = center.y + (outerRadius + 4f * scaleFactor) * sin(rad).toFloat()
         rotate(degrees = deg.toFloat(), pivot = Offset(bx, by)) {
           drawRoundRect(
             color = Color(0xFF334155),
-            topLeft = Offset(bx - 5f * scale, by - 9f * scale),
-            size = Size(10f * scale, 18f * scale),
-            cornerRadius = CornerRadius(3f * scale, 3f * scale),
+            topLeft = Offset(bx - 5f * scaleFactor, by - 9f * scaleFactor),
+            size = Size(10f * scaleFactor, 18f * scaleFactor),
+            cornerRadius = CornerRadius(3f * scaleFactor, 3f * scaleFactor),
           )
         }
       }
@@ -142,7 +289,7 @@ fun FenixWatchPreview(
         color = Color(0xFF475569),
         radius = outerRadius * 0.86f,
         center = center,
-        style = Stroke(width = 1.5f * scale),
+        style = Stroke(width = 1.5f * scaleFactor),
       )
 
       // 5 bezel Torx screws
@@ -151,8 +298,8 @@ fun FenixWatchPreview(
         val rad = Math.toRadians(deg)
         val sx = center.x + (outerRadius * 0.92f) * cos(rad).toFloat()
         val sy = center.y + (outerRadius * 0.92f) * sin(rad).toFloat()
-        drawCircle(color = Color(0xFF64748B), radius = 3.2f * scale, center = Offset(sx, sy))
-        drawCircle(color = Color(0xFF0F172A), radius = 1.4f * scale, center = Offset(sx, sy))
+        drawCircle(color = Color(0xFF64748B), radius = 3.2f * scaleFactor, center = Offset(sx, sy))
+        drawCircle(color = Color(0xFF0F172A), radius = 1.4f * scaleFactor, center = Offset(sx, sy))
       }
 
       // Clipped 240x240 logical watch screen
@@ -173,60 +320,94 @@ fun FenixWatchPreview(
 
         val originX = center.x - screenRadius
         val originY = center.y - screenRadius
-        fun wx(x240: Float) = originX + x240 * scale
-        fun wy(y240: Float) = originY + y240 * scale
+        fun wx(x240: Float) = originX + x240 * scaleFactor
+        fun wy(y240: Float) = originY + y240 * scaleFactor
 
-        val rotationDeg = if (settings.hudStyle == HudStyle.HANDLEBAR_90) 90f else 0f
+        val t = roadTransition.value
 
-        rotate(degrees = rotationDeg, pivot = center) {
-          // 1. Vector Road Map Layer (when enabled and not Minimal HUD)
-          val drawMap =
-            settings.showVectorMap && settings.hudStyle != HudStyle.MINIMAL_HUD
+        rotate(degrees = animatedHudRotation, pivot = center) {
+          // 1. Vector Road Map Layer (smooth 60fps interpolated segments)
+          val drawMap = settings.showVectorMap && settings.hudStyle != HudStyle.MINIMAL_HUD
           if (drawMap) {
-            // Subtle radar rings around vehicle (120, 165)
             drawCircle(
               color = palette.secondaryRoad.copy(alpha = 0.28f),
-              radius = 52f * scale,
+              radius = 52f * scaleFactor,
               center = Offset(wx(120f), wy(165f)),
-              style = Stroke(width = 1f * scale),
+              style = Stroke(width = 1f * scaleFactor),
             )
             drawCircle(
               color = palette.secondaryRoad.copy(alpha = 0.20f),
-              radius = 104f * scale,
+              radius = 104f * scaleFactor,
               center = Offset(wx(120f), wy(165f)),
-              style = Stroke(width = 1f * scale),
+              style = Stroke(width = 1f * scaleFactor),
             )
 
-            // Secondary roads first, primary route on top
-            for (seg in telemetry.vectorRoads.filter { !it.isPrimary }) {
+            // Draw secondary roads first, primary route on top
+            for (pair in pairedSegments) {
+              if (pair.to.isPrimary) continue
+              val prev = pair.from
+              val x1 = if (prev != null) prev.x1 + (pair.to.x1 - prev.x1) * t else pair.to.x1.toFloat()
+              val y1 = if (prev != null) prev.y1 + (pair.to.y1 - prev.y1) * t else pair.to.y1.toFloat()
+              val x2 = if (prev != null) prev.x2 + (pair.to.x2 - prev.x2) * t else pair.to.x2.toFloat()
+              val y2 = if (prev != null) prev.y2 + (pair.to.y2 - prev.y2) * t else pair.to.y2.toFloat()
               drawLine(
-                color = palette.secondaryRoad,
-                start = Offset(wx(seg.x1.toFloat()), wy(seg.y1.toFloat())),
-                end = Offset(wx(seg.x2.toFloat()), wy(seg.y2.toFloat())),
-                strokeWidth = 3.5f * scale,
+                color = palette.secondaryRoad.copy(alpha = if (prev == null) t else 1f),
+                start = Offset(wx(x1), wy(y1)),
+                end = Offset(wx(x2), wy(y2)),
+                strokeWidth = 3.5f * scaleFactor,
                 cap = StrokeCap.Round,
               )
             }
-            for (seg in telemetry.vectorRoads.filter { it.isPrimary }) {
+            for (pair in pairedSegments) {
+              if (!pair.to.isPrimary) continue
+              val prev = pair.from
+              val x1 = if (prev != null) prev.x1 + (pair.to.x1 - prev.x1) * t else pair.to.x1.toFloat()
+              val y1 = if (prev != null) prev.y1 + (pair.to.y1 - prev.y1) * t else pair.to.y1.toFloat()
+              val x2 = if (prev != null) prev.x2 + (pair.to.x2 - prev.x2) * t else pair.to.x2.toFloat()
+              val y2 = if (prev != null) prev.y2 + (pair.to.y2 - prev.y2) * t else pair.to.y2.toFloat()
               drawLine(
-                color = palette.primaryRoad,
-                start = Offset(wx(seg.x1.toFloat()), wy(seg.y1.toFloat())),
-                end = Offset(wx(seg.x2.toFloat()), wy(seg.y2.toFloat())),
-                strokeWidth = 5.5f * scale,
+                color = palette.primaryRoad.copy(alpha = if (prev == null) t else 1f),
+                start = Offset(wx(x1), wy(y1)),
+                end = Offset(wx(x2), wy(y2)),
+                strokeWidth = 5.5f * scaleFactor,
                 cap = StrokeCap.Round,
               )
             }
 
-            // Vehicle chevron at (120, 165)
-            val carPath =
-              Path().apply {
-                moveTo(wx(120f), wy(153f))
-                lineTo(wx(129f), wy(173f))
-                lineTo(wx(120f), wy(168f))
-                lineTo(wx(111f), wy(173f))
-                close()
-              }
-            drawPath(path = carPath, color = palette.arrowColor)
+            // Google-Maps-style pulsing headlight cone + glowing position ring + chevron at (120, 165)
+            val carPivot = Offset(wx(120f), wy(165f))
+            rotate(degrees = chevronLean, pivot = carPivot) {
+              val beamPath =
+                Path().apply {
+                  moveTo(wx(120f), wy(162f))
+                  lineTo(wx(120f - 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                  lineTo(wx(120f + 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                  close()
+                }
+              drawPath(
+                path = beamPath,
+                brush =
+                  Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, palette.primaryRoad.copy(alpha = 0.28f)),
+                    startY = wy(120f),
+                    endY = wy(166f),
+                  ),
+              )
+              drawCircle(
+                color = palette.arrowColor.copy(alpha = 0.24f),
+                radius = 15f * scaleFactor * navBeamPulse,
+                center = carPivot,
+              )
+              val carPath =
+                Path().apply {
+                  moveTo(wx(120f), wy(152f))
+                  lineTo(wx(130f), wy(174f))
+                  lineTo(wx(120f), wy(168.5f))
+                  lineTo(wx(110f), wy(174f))
+                  close()
+                }
+              drawPath(path = carPath, color = palette.arrowColor)
+            }
           }
 
           // 2. Top HUD header scrim for readability over vector roads
@@ -239,19 +420,18 @@ fun FenixWatchPreview(
             drawRect(
               color = palette.bg.copy(alpha = 0.82f),
               topLeft = Offset(wx(0f), wy(0f)),
-              size = Size(240f * scale, headerHeight * scale),
+              size = Size(240f * scaleFactor, headerHeight * scaleFactor),
             )
           }
 
           // 3. Maneuver Arrow + Distance + Street Name + Speed according to HudStyle & TextPreset
-          val distStr = HudPacketCodec.formatDistanceShort(telemetry.distanceToTurnMeters)
+          val distStr = HudPacketCodec.formatDistanceShort(animatedDistanceMeters)
           val streetStr =
             VietnameseTextUtils.formatStreetForWatch(
               telemetry.streetName,
               settings.stripVietnameseAccents,
               maxChars = if (settings.textPreset == TextPreset.STREET_PRIORITY) 22 else 18,
             )
-          val speedVal = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
           val unitStr = if (settings.speedUnit == SpeedUnit.MPH) "mph" else "km/h"
 
           val (distPx, streetPx) =
@@ -264,18 +444,20 @@ fun FenixWatchPreview(
 
           when (settings.hudStyle) {
             HudStyle.MAP_FOCUS -> {
-              drawManeuverArrow(
-                maneuver = telemetry.maneuver,
-                cx = wx(78f),
-                cy = wy(42f),
-                arrowSize = 20f * scale,
-                color = palette.arrowColor,
-              )
+              scale(arrowPop.value, pivot = Offset(wx(78f), wy(42f))) {
+                drawManeuverArrow(
+                  maneuver = telemetry.maneuver,
+                  cx = wx(78f),
+                  cy = wy(42f),
+                  arrowSize = 20f * scaleFactor,
+                  color = palette.arrowColor,
+                )
+              }
               drawWatchText(
                 text = distStr,
                 x = wx(144f),
                 y = wy(48f),
-                textSizePx = (distPx * 0.9f) * scale,
+                textSizePx = (distPx * 0.9f) * scaleFactor,
                 color = palette.textPrimary,
                 bold = true,
               )
@@ -283,25 +465,27 @@ fun FenixWatchPreview(
                 text = streetStr,
                 x = wx(120f),
                 y = wy(68f),
-                textSizePx = (streetPx * 0.9f) * scale,
+                textSizePx = (streetPx * 0.9f) * scaleFactor,
                 color = palette.textMuted,
                 bold = false,
               )
             }
 
             HudStyle.MINIMAL_HUD -> {
-              drawManeuverArrow(
-                maneuver = telemetry.maneuver,
-                cx = wx(120f),
-                cy = wy(68f),
-                arrowSize = 44f * scale,
-                color = palette.arrowColor,
-              )
+              scale(arrowPop.value, pivot = Offset(wx(120f), wy(68f))) {
+                drawManeuverArrow(
+                  maneuver = telemetry.maneuver,
+                  cx = wx(120f),
+                  cy = wy(68f),
+                  arrowSize = 44f * scaleFactor,
+                  color = palette.arrowColor,
+                )
+              }
               drawWatchText(
                 text = distStr,
                 x = wx(120f),
                 y = wy(128f),
-                textSizePx = (distPx * 1.28f) * scale,
+                textSizePx = (distPx * 1.28f) * scaleFactor,
                 color = palette.textPrimary,
                 bold = true,
               )
@@ -309,7 +493,7 @@ fun FenixWatchPreview(
                 text = streetStr,
                 x = wx(120f),
                 y = wy(156f),
-                textSizePx = (streetPx * 1.05f) * scale,
+                textSizePx = (streetPx * 1.05f) * scaleFactor,
                 color = palette.textMuted,
                 bold = false,
               )
@@ -317,18 +501,20 @@ fun FenixWatchPreview(
 
             HudStyle.MAP_AND_HUD,
             HudStyle.HANDLEBAR_90 -> {
-              drawManeuverArrow(
-                maneuver = telemetry.maneuver,
-                cx = wx(76f),
-                cy = wy(48f),
-                arrowSize = 25f * scale,
-                color = palette.arrowColor,
-              )
+              scale(arrowPop.value, pivot = Offset(wx(76f), wy(48f))) {
+                drawManeuverArrow(
+                  maneuver = telemetry.maneuver,
+                  cx = wx(76f),
+                  cy = wy(48f),
+                  arrowSize = 25f * scaleFactor,
+                  color = palette.arrowColor,
+                )
+              }
               drawWatchText(
                 text = distStr,
                 x = wx(146f),
                 y = wy(55f),
-                textSizePx = distPx * scale,
+                textSizePx = distPx * scaleFactor,
                 color = palette.textPrimary,
                 bold = true,
               )
@@ -336,7 +522,7 @@ fun FenixWatchPreview(
                 text = streetStr,
                 x = wx(120f),
                 y = wy(86f),
-                textSizePx = streetPx * scale,
+                textSizePx = streetPx * scaleFactor,
                 color = palette.textMuted,
                 bold = false,
               )
@@ -351,46 +537,62 @@ fun FenixWatchPreview(
             drawRoundRect(
               color = palette.speedBg,
               topLeft = Offset(wx(120f - pillW / 2f), wy(pillTop)),
-              size = Size(pillW * scale, pillH * scale),
-              cornerRadius = CornerRadius(14f * scale, 14f * scale),
+              size = Size(pillW * scaleFactor, pillH * scaleFactor),
+              cornerRadius = CornerRadius(14f * scaleFactor, 14f * scaleFactor),
             )
             drawRoundRect(
               color = palette.accent,
               topLeft = Offset(wx(120f - pillW / 2f), wy(pillTop)),
-              size = Size(pillW * scale, pillH * scale),
-              cornerRadius = CornerRadius(14f * scale, 14f * scale),
-              style = Stroke(width = 1.4f * scale),
+              size = Size(pillW * scaleFactor, pillH * scaleFactor),
+              cornerRadius = CornerRadius(14f * scaleFactor, 14f * scaleFactor),
+              style = Stroke(width = 1.4f * scaleFactor),
             )
             val speedFont = if (settings.hudStyle == HudStyle.MINIMAL_HUD) 21f else 16f
             drawWatchText(
-              text = "$speedVal $unitStr",
+              text = "$animatedSpeed $unitStr",
               x = wx(120f),
               y = wy(pillTop + pillH * 0.72f),
-              textSizePx = speedFont * scale,
+              textSizePx = speedFont * scaleFactor,
               color = palette.textPrimary,
               bold = true,
             )
           }
         }
 
-        // 5. Outer circular trip progress arc
+        // 5. Outer circular trip progress arc (smoothly animated)
         drawArc(
           color = palette.secondaryRoad.copy(alpha = 0.35f),
           startAngle = -90f,
           sweepAngle = 360f,
           useCenter = false,
-          topLeft = Offset(center.x - screenRadius + 3f * scale, center.y - screenRadius + 3f * scale),
-          size = Size((screenRadius - 3f * scale) * 2f, (screenRadius - 3f * scale) * 2f),
-          style = Stroke(width = 4f * scale),
+          topLeft =
+            Offset(
+              center.x - screenRadius + 3f * scaleFactor,
+              center.y - screenRadius + 3f * scaleFactor,
+            ),
+          size =
+            Size(
+              (screenRadius - 3f * scaleFactor) * 2f,
+              (screenRadius - 3f * scaleFactor) * 2f,
+            ),
+          style = Stroke(width = 4f * scaleFactor),
         )
         drawArc(
           color = palette.accent,
           startAngle = -90f,
-          sweepAngle = (telemetry.progressFraction.coerceIn(0f, 1f) * 360f),
+          sweepAngle = (animatedProgress * 360f),
           useCenter = false,
-          topLeft = Offset(center.x - screenRadius + 3f * scale, center.y - screenRadius + 3f * scale),
-          size = Size((screenRadius - 3f * scale) * 2f, (screenRadius - 3f * scale) * 2f),
-          style = Stroke(width = 4f * scale, cap = StrokeCap.Round),
+          topLeft =
+            Offset(
+              center.x - screenRadius + 3f * scaleFactor,
+              center.y - screenRadius + 3f * scaleFactor,
+            ),
+          size =
+            Size(
+              (screenRadius - 3f * scaleFactor) * 2f,
+              (screenRadius - 3f * scaleFactor) * 2f,
+            ),
+          style = Stroke(width = 4f * scaleFactor, cap = StrokeCap.Round),
         )
 
         // Subtle MIP glass diagonal sheen

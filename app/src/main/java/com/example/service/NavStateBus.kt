@@ -166,8 +166,8 @@ object NavStateBus {
       }
     val nextBearing =
       when (scenario) {
-        SimScenario.ROUNDABOUT -> (cur.bearingDeg + 6f) % 360f
-        SimScenario.URBAN_RIGHT -> if (nextDist < 35) 18f else 0f
+        SimScenario.ROUNDABOUT -> (cur.bearingDeg + 8f) % 360f
+        SimScenario.URBAN_RIGHT -> ((45 - nextDist).coerceIn(0, 35) / 35f) * 42f
         else -> 0f
       }
     applySimulatedScenario(scenario, s, nextDist, nextBearing, cur.speedKmh)
@@ -268,10 +268,11 @@ object NavStateBus {
         etaText = if (scenario == SimScenario.ARRIVED) "Đã đến" else "17:45",
         progressFraction =
           when (scenario) {
-            SimScenario.URBAN_RIGHT -> 0.45f
-            SimScenario.HIGHWAY_STRAIGHT -> 0.28f
-            SimScenario.ROUNDABOUT -> 0.74f
             SimScenario.ARRIVED -> 1.0f
+            else -> {
+              val base = SimulatedRoadGenerator.scenarioBaseTelemetry(scenario, settings.mapZoomRadiusMeters).second.toFloat().coerceAtLeast(1f)
+              (0.25f + (1f - (distanceMeters / base).coerceIn(0f, 1f)) * 0.72f).coerceIn(0.25f, 0.98f)
+            }
           },
         speedKmh = speedKmh,
         bearingDeg = bearingDeg,

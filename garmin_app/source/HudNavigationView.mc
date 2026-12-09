@@ -1,11 +1,13 @@
 import Toybox.Attention;
 import Toybox.Graphics;
 import Toybox.Lang;
+import Toybox.Timer;
 import Toybox.WatchUi;
 
 class HudNavigationView extends WatchUi.View {
     // Telemetry state
     hidden var mManeuver as Number = 0;
+    hidden var mPrevManeuver as Number = 0;
     hidden var mDistMeters as Number = 150;
     hidden var mLastDistMeters as Number = 9999;
     hidden var mDistText as String = "150m";
@@ -27,22 +29,43 @@ class HudNavigationView extends WatchUi.View {
 
     // Flat vector segments [x1, y1, x2, y2, ...] (up to 18 segments = 72 ints)
     hidden var mRoads as Array<Number>? = null;
+    hidden var mPrevRoads as Array<Number>? = null;
+    hidden var mInterpRoads as Array<Number>;
+    hidden var mInterpLen as Number = 0;
+
+    // Lightweight frame-interpolation timer (~11 FPS between 1s BLE packets)
+    hidden var mAnimTimer as Timer.Timer?;
+    hidden var mAnimStep as Number = 9;
+    hidden var mAnimMaxSteps as Number = 9;
+    hidden var mArrowPopStep as Number = 4;
 
     // Vibration hysteresis flags
     hidden var mVibratedFar as Boolean = false;
     hidden var mVibratedNear as Boolean = false;
 
-    // Pre-allocated vehicle chevron polygons to minimize GC in onUpdate
+    // Pre-allocated vehicle chevron & headlight cone polygons to minimize GC in onUpdate
     hidden var mCarPoly;
     hidden var mCarPoly90;
+    hidden var mBeamPoly;
 
     function initialize() {
         View.initialize();
-        mCarPoly = [ [120, 153], [129, 173], [120, 168], [111, 173] ];
-        mCarPoly90 = [ [87, 120], [67, 129], [72, 120], [67, 111] ];
+        mCarPoly = [ [120, 152], [130, 174], [120, 168], [110, 174] ];
+        mCarPoly90 = [ [88, 120], [66, 130], [72, 120], [66, 110] ];
+        mBeamPoly = [ [120, 160], [104, 130], [136, 130] ];
+
+        mInterpRoads = [] as Array<Number>;
+        for (var k = 0; k < 72; k += 1) {
+            mInterpRoads.add(0);
+        }
+    }
+
+    function onHide() as Void {
+        stopAnimTimer();
     }
 
     function updateFromPhone(data as Dictionary) as Void {
+        var oldRoads = mRoads;
         var v = null;
         v = data["m"]; if (v instanceof Number) { mManeuver = v; }
         v = data["d"]; if (v instanceof Number) { mDistMeters = v; }
@@ -62,8 +85,126 @@ class HudNavigationView extends WatchUi.View {
         v = data["zm"]; if (v instanceof Number) { mZoomRadius = v; }
         v = data["rd"]; if (v instanceof Array) { mRoads = v as Array<Number>; }
 
+        if (mManeuver != mPrevManeuver) {
+            mPrevManeuver = mManeuver;
+            mArrowPopStep = 0;
+        }
+
+        var nextRoads = mRoads;
+        var shouldAnimateMap = (mSpeed > 3 && mShowMap == 1 && mHudStyle != 2 && oldRoads != null && nextRoads != null);
+        if (shouldAnimateMap && oldRoads != null && nextRoads != null) {
+            mPrevRoads = oldRoads;
+            mAnimStep = 1;
+            rebuildInterpRoads();
+            startAnimTimer();
+        } else {
+            mPrevRoads = nextRoads;
+            mAnimStep = mAnimMaxSteps;
+            copyTargetToInterp();
+            if (mArrowPopStep < 4) {
+                startAnimTimer();
+            } else {
+                stopAnimTimer();
+            }
+        }
+
         checkTurnVibration();
         WatchUi.requestUpdate();
+    }
+
+    function onAnimTick() as Void {
+        var needsMore = false;
+        if (mAnimStep < mAnimMaxSteps) {
+            mAnimStep += 1;
+            rebuildInterpRoads();
+            needsMore = true;
+        }
+        if (mArrowPopStep < 4) {
+            mArrowPopStep += 1;
+            needsMore = true;
+        }
+        WatchUi.requestUpdate();
+        if (!needsMore) {
+            stopAnimTimer();
+        }
+    }
+
+    hidden function startAnimTimer() as Void {
+        if (mAnimTimer == null) {
+            var t = new Timer.Timer();
+            mAnimTimer = t;
+            t.start(method(:onAnimTick), 90, true);
+        }
+    }
+
+    hidden function stopAnimTimer() as Void {
+        var t = mAnimTimer;
+        if (t != null) {
+            t.stop();
+            mAnimTimer = null;
+        }
+    }
+
+    hidden function copyTargetToInterp() as Void {
+        var roads = mRoads;
+        if (roads == null) {
+            mInterpLen = 0;
+            return;
+        }
+        var n = roads.size();
+        if (n > 72) { n = 72; }
+        for (var i = 0; i < n; i += 1) {
+            mInterpRoads[i] = roads[i];
+        }
+        mInterpLen = n;
+    }
+
+    hidden function rebuildInterpRoads() as Void {
+        var target = mRoads;
+        var prev = mPrevRoads;
+        if (target == null) {
+            mInterpLen = 0;
+            return;
+        }
+        var tn = target.size();
+        if (tn > 72) { tn = 72; }
+        if (prev == null || prev.size() != tn || mAnimStep >= mAnimMaxSteps) {
+            copyTargetToInterp();
+            return;
+        }
+
+        var step = mAnimStep;
+        var maxSteps = mAnimMaxSteps;
+        var i = 0;
+        while (i + 3 < tn) {
+            var px1 = prev[i];
+            var py1 = prev[i + 1];
+            var px2 = prev[i + 2];
+            var py2 = prev[i + 3];
+
+            var tx1 = target[i];
+            var ty1 = target[i + 1];
+            var tx2 = target[i + 2];
+            var ty2 = target[i + 3];
+
+            var dx = tx1 - px1; if (dx < 0) { dx = -dx; }
+            var dy = ty1 - py1; if (dy < 0) { dy = -dy; }
+
+            // Guard against cross-screen warping if segment indices changed
+            if (dx < 45 && dy < 45) {
+                mInterpRoads[i] = px1 + ((tx1 - px1) * step) / maxSteps;
+                mInterpRoads[i + 1] = py1 + ((ty1 - py1) * step) / maxSteps;
+                mInterpRoads[i + 2] = px2 + ((tx2 - px2) * step) / maxSteps;
+                mInterpRoads[i + 3] = py2 + ((ty2 - py2) * step) / maxSteps;
+            } else {
+                mInterpRoads[i] = tx1;
+                mInterpRoads[i + 1] = ty1;
+                mInterpRoads[i + 2] = tx2;
+                mInterpRoads[i + 3] = ty2;
+            }
+            i += 4;
+        }
+        mInterpLen = i;
     }
 
     function cycleHudStyleLocal() as Void {
@@ -106,6 +247,7 @@ class HudNavigationView extends WatchUi.View {
         var textColor = Graphics.COLOR_WHITE;
         var mutedColor = Graphics.COLOR_LT_GRAY;
         var accentColor = Graphics.COLOR_BLUE;
+        var beamColor = 0x004466;
 
         if (mColorTheme == 1) {
             bgColor = Graphics.COLOR_WHITE;
@@ -114,6 +256,7 @@ class HudNavigationView extends WatchUi.View {
             textColor = Graphics.COLOR_BLACK;
             mutedColor = Graphics.COLOR_DK_GRAY;
             accentColor = Graphics.COLOR_BLUE;
+            beamColor = 0xCBD5E1;
         } else if (mColorTheme == 2) {
             bgColor = 0x050F07;
             roadColor = 0x1E4D2B;
@@ -121,26 +264,30 @@ class HudNavigationView extends WatchUi.View {
             textColor = Graphics.COLOR_WHITE;
             mutedColor = Graphics.COLOR_GREEN;
             accentColor = Graphics.COLOR_GREEN;
+            beamColor = 0x0D3B1A;
         }
 
         dc.setColor(bgColor, bgColor);
         dc.clear();
 
         var isRot90 = (mHudStyle == 3);
-        var roads = mRoads;
-        var drawMap = (mShowMap == 1 && mHudStyle != 2 && roads != null);
+        var drawMap = (mShowMap == 1 && mHudStyle != 2 && mInterpLen > 0);
 
-        // 1. Vector street segments (zero trigonometry in onUpdate)
-        if (drawMap && roads != null) {
+        // 1. Interpolated vector street segments (zero trigonometry in onUpdate)
+        if (drawMap) {
+            if (!isRot90) {
+                dc.setColor(beamColor, Graphics.COLOR_TRANSPARENT);
+                dc.fillPolygon(mBeamPoly);
+            }
+
             dc.setColor(roadColor, Graphics.COLOR_TRANSPARENT);
             dc.setPenWidth(3);
-            var n = roads.size();
             var i = 0;
-            while (i + 3 < n) {
-                var x1 = roads[i];
-                var y1 = roads[i + 1];
-                var x2 = roads[i + 2];
-                var y2 = roads[i + 3];
+            while (i + 3 < mInterpLen) {
+                var x1 = mInterpRoads[i];
+                var y1 = mInterpRoads[i + 1];
+                var x2 = mInterpRoads[i + 2];
+                var y2 = mInterpRoads[i + 3];
                 if (isRot90) {
                     dc.drawLine(240 - y1, x1, 240 - y2, x2);
                 } else {
@@ -176,34 +323,31 @@ class HudNavigationView extends WatchUi.View {
             streetFont = Graphics.FONT_SMALL;
         }
 
+        var popMul = 6 + mArrowPopStep; // 6..10 tenths for smooth entrance
         if (mHudStyle == 2) {
-            // Minimal Large HUD
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 120, 66, 36);
+            drawManeuverArrow(dc, mManeuver, 120, 66, (36 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(120, 114, Graphics.FONT_NUMBER_MILD, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(120, 152, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else if (mHudStyle == 1) {
-            // Map Focus
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 76, 36, 18);
+            drawManeuverArrow(dc, mManeuver, 76, 36, (18 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(146, 22, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(120, 52, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else if (isRot90) {
-            // Handlebar 90-degree layout (HUD on right side)
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 188, 78, 22);
+            drawManeuverArrow(dc, mManeuver, 188, 78, (22 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(184, 118, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(152, 182, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else {
-            // Balanced Map + HUD (default)
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 74, 44, 22);
+            drawManeuverArrow(dc, mManeuver, 74, 44, (22 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(148, 28, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
@@ -236,7 +380,6 @@ class HudNavigationView extends WatchUi.View {
 
     hidden function drawManeuverArrow(dc as Graphics.Dc, m as Number, cx as Number, cy as Number, s as Number) as Void {
         if (m == 1) {
-            // Right turn polygon
             var hs = s / 2;
             var poly = [
                 [cx - hs, cy + s],
@@ -251,7 +394,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(poly);
         } else if (m == 2) {
-            // Left turn polygon
             var hs = s / 2;
             var poly = [
                 [cx + hs, cy + s],
@@ -266,7 +408,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(poly);
         } else if (m == 3) {
-            // Slight right
             var poly = [
                 [cx - (s / 2), cy + s],
                 [cx + (s / 3), cy - (s / 3)],
@@ -278,7 +419,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(poly);
         } else if (m == 4) {
-            // Slight left
             var poly = [
                 [cx + (s / 2), cy + s],
                 [cx - (s / 3), cy - (s / 3)],
@@ -290,7 +430,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(poly);
         } else if (m == 5) {
-            // U-Turn
             dc.setPenWidth(5);
             dc.drawArc(cx, cy - (s / 4), s / 2, Graphics.ARC_CLOCKWISE, 180, 0);
             dc.drawLine(cx - (s / 2), cy - (s / 4), cx - (s / 2), cy + s);
@@ -302,7 +441,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(tip);
         } else if (m == 6) {
-            // Roundabout
             dc.setPenWidth(4);
             dc.drawCircle(cx, cy, s / 2);
             dc.drawLine(cx, cy + (s / 2), cx, cy + s);
@@ -314,7 +452,6 @@ class HudNavigationView extends WatchUi.View {
             ];
             dc.fillPolygon(exitTip);
         } else if (m == 7) {
-            // Destination target
             dc.setPenWidth(4);
             dc.drawCircle(cx, cy - (s / 6), s * 2 / 3);
             dc.setPenWidth(1);
@@ -323,7 +460,6 @@ class HudNavigationView extends WatchUi.View {
             dc.drawLine(cx, cy + (s / 2), cx, cy + s);
             dc.setPenWidth(1);
         } else {
-            // Straight arrow (default)
             var poly = [
                 [cx, cy - s],
                 [cx + (s * 2 / 3), cy - (s / 5)],
