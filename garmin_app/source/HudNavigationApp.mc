@@ -45,6 +45,10 @@ class HudNavigationApp extends Application.AppBase {
             if (dict.hasKey("cmd")) {
                 var cmd = dict["cmd"];
                 if (cmd instanceof String && cmd.equals("ping")) {
+                    var pingView = mView;
+                    if (pingView != null) {
+                        pingView.onPingReceived();
+                    }
                     sendCommandToPhone("pong");
                     return;
                 }

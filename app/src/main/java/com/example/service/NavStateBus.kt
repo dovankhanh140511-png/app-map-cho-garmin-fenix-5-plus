@@ -179,6 +179,16 @@ object NavStateBus {
     connectIqBridge.sendTelemetryPacket(_telemetry.value, _settings.value)
   }
 
+  fun launchWatchApp() {
+    if (!initialized) return
+    connectIqBridge.launchWatchApp()
+  }
+
+  fun refreshWatchConnection() {
+    if (!initialized) return
+    connectIqBridge.ensureReadyAndRefresh()
+  }
+
   fun triggerContinueNextLeg(): Boolean {
     val intent = pendingContinueIntent ?: return false
     return try {

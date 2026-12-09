@@ -107,6 +107,7 @@ data class HudSettings(
   val alertDistanceFarMeters: Int = 100,
   val alertDistanceNearMeters: Int = 30,
   val updateIntervalSeconds: Int = 1,
+  val batteryOemConfirmed: Boolean = false,
 )
 
 data class VectorSegment(
@@ -150,7 +151,10 @@ data class PacketLogEntry(
 data class PermissionStatus(
   val notificationAccess: Boolean = false,
   val locationAccess: Boolean = false,
+  val bluetoothAccess: Boolean = true,
+  val postNotificationsAccess: Boolean = true,
   val batteryUnrestricted: Boolean = false,
+  val batteryOemConfirmed: Boolean = false,
 )
 
 data class WatchStatus(
@@ -159,4 +163,5 @@ data class WatchStatus(
   val packetsSent: Int = 0,
   val lastHeartbeatText: String = "--:--:--",
   val lastAckSummary: String = "Preview Ready",
+  val watchAppInstalled: Boolean? = null,
 )

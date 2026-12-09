@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -26,12 +27,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.DirectionsBike
+import androidx.compose.material.icons.automirrored.filled.Launch
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,7 +54,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,14 +89,16 @@ fun DashboardScreen(
   onToggleSimAutoPlay: () -> Unit,
   onToggleLiveGps: (Boolean) -> Unit,
   onContinueNextLeg: () -> Unit,
+  onLaunchWatchApp: () -> Unit,
+  onPingWatch: () -> Unit,
   onSaveTrip: () -> Unit,
   onDeleteTrip: (Long) -> Unit,
   onClearTrips: () -> Unit,
   onNavigateToStudio: () -> Unit,
+  onNavigateToSettings: () -> Unit,
   onRefreshPermissions: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val context = LocalContext.current
   val locationLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
       val granted =
@@ -157,6 +162,36 @@ fun DashboardScreen(
       }
     }
 
+    // Missing essential permissions prompt (Bluetooth / Notification Access)
+    if (!permissions.bluetoothAccess || !permissions.notificationAccess) {
+      item {
+        Card(
+          onClick = onNavigateToSettings,
+          shape = MaterialTheme.shapes.large,
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+          modifier = Modifier.fillMaxWidth().testTag("missing_perms_banner"),
+        ) {
+          Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Warning,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Text(
+              text = strings.missingPermsBanner,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.weight(1f),
+            )
+          }
+        }
+      }
+    }
+
     // Garmin Watch Status Card
     item {
       val statusColor =
@@ -213,6 +248,13 @@ fun DashboardScreen(
                     color = statusColor,
                   )
                 }
+                Text(
+                  text = watchStatus.lastAckSummary,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
               }
             }
           }
@@ -231,6 +273,30 @@ fun DashboardScreen(
               value = watchStatus.lastHeartbeatText,
               modifier = Modifier.weight(1f),
             )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            OutlinedButton(
+              onClick = onLaunchWatchApp,
+              modifier = Modifier.weight(1f).testTag("dashboard_open_watch_app"),
+              shape = MaterialTheme.shapes.medium,
+            ) {
+              Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(strings.openWatchApp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FilledTonalButton(
+              onClick = onPingWatch,
+              modifier = Modifier.weight(1f).testTag("dashboard_ping_watch"),
+              shape = MaterialTheme.shapes.medium,
+            ) {
+              Icon(Icons.Default.Sensors, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(strings.pingWatch, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
           }
         }
       }
@@ -258,12 +324,14 @@ fun DashboardScreen(
             } else if (permissions.locationAccess) {
               onToggleLiveGps(true)
             } else {
-              locationLauncher.launch(
-                arrayOf(
-                  Manifest.permission.ACCESS_FINE_LOCATION,
-                  Manifest.permission.ACCESS_COARSE_LOCATION,
-                )
-              )
+              val req = buildList {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                  add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+              }.toTypedArray()
+              locationLauncher.launch(req)
             }
           },
           modifier = Modifier.weight(1f).height(52.dp).testTag("toggle_live_gps_button"),

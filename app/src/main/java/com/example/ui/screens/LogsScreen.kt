@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Launch
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Refresh
@@ -25,6 +26,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,6 +44,7 @@ fun LogsScreen(
   logs: List<PacketLogEntry>,
   strings: UiStrings,
   onPingWatch: () -> Unit,
+  onLaunchWatchApp: () -> Unit,
   onReconnect: () -> Unit,
   onClearLogs: () -> Unit,
   modifier: Modifier = Modifier,
@@ -63,27 +66,38 @@ fun LogsScreen(
     }
 
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        Button(
-          onClick = onPingWatch,
-          modifier = Modifier.weight(1f).testTag("ping_watch_button"),
-          shape = MaterialTheme.shapes.medium,
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          Icon(Icons.Default.Sensors, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(strings.pingWatch, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          Button(
+            onClick = onPingWatch,
+            modifier = Modifier.weight(1f).testTag("ping_watch_button"),
+            shape = MaterialTheme.shapes.medium,
+          ) {
+            Icon(Icons.Default.Sensors, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(strings.pingWatch, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+          FilledTonalButton(
+            onClick = onReconnect,
+            modifier = Modifier.weight(1f).testTag("reconnect_watch_button"),
+            shape = MaterialTheme.shapes.medium,
+          ) {
+            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(strings.reconnectWatch, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
         }
-        FilledTonalButton(
-          onClick = onReconnect,
-          modifier = Modifier.weight(1f).testTag("reconnect_watch_button"),
+        OutlinedButton(
+          onClick = onLaunchWatchApp,
+          modifier = Modifier.fillMaxWidth().testTag("logs_open_watch_app_button"),
           shape = MaterialTheme.shapes.medium,
         ) {
-          Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+          Icon(Icons.AutoMirrored.Filled.Launch, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(6.dp))
-          Text(strings.reconnectWatch, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          Text(strings.openWatchApp)
         }
       }
     }

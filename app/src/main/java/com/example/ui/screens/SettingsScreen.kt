@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -19,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -29,7 +31,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AppLanguage
@@ -61,12 +62,21 @@ fun SettingsScreen(
   onSetUpdateInterval: (Int) -> Unit,
   onOpenNotificationSettings: () -> Unit,
   onOpenBatterySettings: () -> Unit,
+  onOpenSystemBatteryList: () -> Unit,
+  onConfirmBatteryOem: (Boolean) -> Unit,
   onRefreshPermissions: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val context = LocalContext.current
   val locationLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+      onRefreshPermissions()
+    }
+  val bluetoothLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+      onRefreshPermissions()
+    }
+  val postNotifLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
       onRefreshPermissions()
     }
 
@@ -256,16 +266,37 @@ fun SettingsScreen(
     // Permissions (ColorOS / Android 14-16 safe)
     item {
       SectionCard(title = strings.permissionsSection) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          PermissionRow(
+            title = strings.permBluetoothTitle,
+            granted = permissions.bluetoothAccess,
+            statusLabel = if (permissions.bluetoothAccess) strings.permGranted else strings.permMissing,
+            strings = strings,
+            onClick = { bluetoothLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) },
+            tag = "perm_bluetooth_button",
+          )
+        }
+
         PermissionRow(
           title = strings.permNotificationTitle,
           granted = permissions.notificationAccess,
+          statusLabel = if (permissions.notificationAccess) strings.permGranted else strings.permMissing,
           strings = strings,
           onClick = onOpenNotificationSettings,
           tag = "perm_notification_button",
         )
+        if (!permissions.notificationAccess) {
+          Text(
+            text = strings.permNotificationHint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
         PermissionRow(
           title = strings.permLocationTitle,
           granted = permissions.locationAccess,
+          statusLabel = if (permissions.locationAccess) strings.permGranted else strings.permMissing,
           strings = strings,
           onClick = {
             locationLauncher.launch(
@@ -277,13 +308,53 @@ fun SettingsScreen(
           },
           tag = "perm_location_button",
         )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          PermissionRow(
+            title = strings.permPostNotifTitle,
+            granted = permissions.postNotificationsAccess,
+            statusLabel =
+              if (permissions.postNotificationsAccess) strings.permGranted else strings.permMissing,
+            strings = strings,
+            onClick = { postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+            tag = "perm_post_notif_button",
+          )
+        }
+
+        val batteryOk = permissions.batteryUnrestricted || permissions.batteryOemConfirmed
+        val batteryLabel =
+          when {
+            permissions.batteryUnrestricted -> strings.permGranted
+            permissions.batteryOemConfirmed -> strings.permGrantedOem
+            else -> strings.permMissing
+          }
         PermissionRow(
           title = strings.permBatteryTitle,
-          granted = permissions.batteryUnrestricted,
+          granted = batteryOk,
+          statusLabel = batteryLabel,
           strings = strings,
           onClick = onOpenBatterySettings,
           tag = "perm_battery_button",
         )
+        Text(
+          text = strings.permBatteryHint,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          FilledTonalButton(
+            onClick = { onConfirmBatteryOem(!permissions.batteryOemConfirmed) },
+            modifier = Modifier.testTag("perm_battery_oem_confirm"),
+          ) {
+            Text(strings.permBatteryConfirmOem)
+          }
+          OutlinedButton(
+            onClick = onOpenSystemBatteryList,
+            modifier = Modifier.testTag("perm_battery_system_list"),
+          ) {
+            Text(strings.permBatterySystemList)
+          }
+        }
       }
     }
   }
@@ -338,6 +409,7 @@ private fun ToggleRow(
 private fun PermissionRow(
   title: String,
   granted: Boolean,
+  statusLabel: String,
   strings: UiStrings,
   onClick: () -> Unit,
   tag: String,
@@ -356,7 +428,7 @@ private fun PermissionRow(
           else MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
       ) {
         Text(
-          text = if (granted) strings.permGranted else strings.permMissing,
+          text = statusLabel,
           style = MaterialTheme.typography.labelSmall,
           color =
             if (granted) MaterialTheme.colorScheme.tertiary

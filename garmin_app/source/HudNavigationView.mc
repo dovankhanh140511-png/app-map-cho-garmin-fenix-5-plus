@@ -207,6 +207,18 @@ class HudNavigationView extends WatchUi.View {
         mInterpLen = i;
     }
 
+    function onPingReceived() as Void {
+        mStreet = "BLE PING OK";
+        mArrowPopStep = 0;
+        startAnimTimer();
+        if (mVibLevel > 0 && (Attention has :vibrate)) {
+            Attention.vibrate([
+                new Attention.VibeProfile(70, 140)
+            ]);
+        }
+        WatchUi.requestUpdate();
+    }
+
     function cycleHudStyleLocal() as Void {
         mHudStyle = (mHudStyle + 1) % 4;
         WatchUi.requestUpdate();

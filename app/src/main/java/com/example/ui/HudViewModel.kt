@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -59,13 +60,30 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   private val _isSimAutoPlaying = MutableStateFlow(false)
   val isSimAutoPlaying: StateFlow<Boolean> = _isSimAutoPlaying.asStateFlow()
 
-  private val _permissions = MutableStateFlow(readPermissionStatus(application))
+  private val _permissions =
+    MutableStateFlow(readPermissionStatus(application, NavStateBus.settings.value.batteryOemConfirmed))
   val permissions: StateFlow<PermissionStatus> = _permissions.asStateFlow()
 
   private var simLoopJob: Job? = null
 
+  init {
+    viewModelScope.launch {
+      NavStateBus.settings.collect { loaded ->
+        _permissions.value = readPermissionStatus(getApplication(), loaded.batteryOemConfirmed)
+      }
+    }
+  }
+
   fun refreshPermissions() {
-    _permissions.value = readPermissionStatus(getApplication())
+    val app = getApplication<Application>()
+    val status = readPermissionStatus(app, NavStateBus.settings.value.batteryOemConfirmed)
+    _permissions.value = status
+    if (status.notificationAccess) {
+      MapsNotificationListenerService.tryRequestRebind(app)
+    }
+    if (status.bluetoothAccess) {
+      NavStateBus.refreshWatchConnection()
+    }
   }
 
   fun selectScenario(scenario: SimScenario) {
@@ -123,8 +141,16 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   fun setAlertNear(meters: Int) = updateSettings { it.copy(alertDistanceNearMeters = meters) }
   fun setUpdateInterval(seconds: Int) = updateSettings { it.copy(updateIntervalSeconds = seconds.coerceIn(1, 3)) }
 
+  fun setBatteryOemConfirmed(confirmed: Boolean) {
+    updateSettings(autoSync = false) { it.copy(batteryOemConfirmed = confirmed) }
+  }
+
   fun syncNowToWatch() {
     NavStateBus.pushToWatch()
+  }
+
+  fun launchWatchApp() {
+    NavStateBus.launchWatchApp()
   }
 
   fun pingWatch() {
@@ -198,6 +224,12 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun openBatterySettings(context: Context) {
+    // Open direct App Details first so ColorOS / OPPO shows App -> Battery -> Allow background activity
+    // and the 3-dot Restricted Settings toggle directly without getting stuck on generic lists.
+    openAppDetailsSettings(context)
+  }
+
+  fun openSystemBatteryOptimizationList(context: Context) {
     try {
       val intent =
         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
@@ -221,7 +253,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  private fun readPermissionStatus(context: Context): PermissionStatus {
+  private fun readPermissionStatus(context: Context, batteryOemConfirmed: Boolean): PermissionStatus {
     val flat =
       Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
     val cn = ComponentName(context, MapsNotificationListenerService::class.java)
@@ -233,13 +265,32 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
 
+    val btOk =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+          PackageManager.PERMISSION_GRANTED
+      } else {
+        true
+      }
+
+    val postNotifOk =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      } else {
+        true
+      }
+
     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val batteryOk = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
 
     return PermissionStatus(
       notificationAccess = notifOk,
       locationAccess = locOk,
+      bluetoothAccess = btOk,
+      postNotificationsAccess = postNotifOk,
       batteryUnrestricted = batteryOk,
+      batteryOemConfirmed = batteryOemConfirmed,
     )
   }
 }

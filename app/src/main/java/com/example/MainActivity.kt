@@ -209,10 +209,13 @@ private fun FenixHudRoot(viewModel: HudViewModel) {
                 onToggleSimAutoPlay = viewModel::toggleSimAutoPlay,
                 onToggleLiveGps = viewModel::toggleLiveGps,
                 onContinueNextLeg = viewModel::triggerContinueNextLeg,
+                onLaunchWatchApp = viewModel::launchWatchApp,
+                onPingWatch = viewModel::pingWatch,
                 onSaveTrip = viewModel::saveCurrentTripToHistory,
                 onDeleteTrip = viewModel::deleteTrip,
                 onClearTrips = viewModel::clearTripHistory,
                 onNavigateToStudio = { navigateTo(ROUTE_STUDIO) },
+                onNavigateToSettings = { navigateTo(ROUTE_SETTINGS) },
                 onRefreshPermissions = viewModel::refreshPermissions,
               )
             }
@@ -248,6 +251,8 @@ private fun FenixHudRoot(viewModel: HudViewModel) {
                 onSetUpdateInterval = viewModel::setUpdateInterval,
                 onOpenNotificationSettings = { viewModel.openNotificationAccessSettings(context) },
                 onOpenBatterySettings = { viewModel.openBatterySettings(context) },
+                onOpenSystemBatteryList = { viewModel.openSystemBatteryOptimizationList(context) },
+                onConfirmBatteryOem = viewModel::setBatteryOemConfirmed,
                 onRefreshPermissions = viewModel::refreshPermissions,
               )
             }
@@ -256,6 +261,7 @@ private fun FenixHudRoot(viewModel: HudViewModel) {
                 logs = logs,
                 strings = strings,
                 onPingWatch = viewModel::pingWatch,
+                onLaunchWatchApp = viewModel::launchWatchApp,
                 onReconnect = viewModel::reconnectWatch,
                 onClearLogs = viewModel::clearLogs,
               )

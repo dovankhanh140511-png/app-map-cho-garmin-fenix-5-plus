@@ -37,6 +37,7 @@ class SettingsDataStore(private val context: Context) {
     val ALERT_FAR = intPreferencesKey("alert_far")
     val ALERT_NEAR = intPreferencesKey("alert_near")
     val UPDATE_INTERVAL = intPreferencesKey("update_interval")
+    val BATTERY_OEM_CONFIRMED = booleanPreferencesKey("battery_oem_confirmed")
   }
 
   val settingsFlow: Flow<HudSettings> =
@@ -60,6 +61,7 @@ class SettingsDataStore(private val context: Context) {
         alertDistanceFarMeters = (prefs[Keys.ALERT_FAR] ?: 100).coerceIn(50, 200),
         alertDistanceNearMeters = (prefs[Keys.ALERT_NEAR] ?: 30).coerceIn(10, 80),
         updateIntervalSeconds = (prefs[Keys.UPDATE_INTERVAL] ?: 1).coerceIn(1, 3),
+        batteryOemConfirmed = prefs[Keys.BATTERY_OEM_CONFIRMED] ?: false,
       )
     }
 
@@ -86,6 +88,7 @@ class SettingsDataStore(private val context: Context) {
           alertDistanceFarMeters = prefs[Keys.ALERT_FAR] ?: 100,
           alertDistanceNearMeters = prefs[Keys.ALERT_NEAR] ?: 30,
           updateIntervalSeconds = prefs[Keys.UPDATE_INTERVAL] ?: 1,
+          batteryOemConfirmed = prefs[Keys.BATTERY_OEM_CONFIRMED] ?: false,
         )
       val next = transform(current)
       prefs[Keys.LANGUAGE] = next.language.code
@@ -102,6 +105,7 @@ class SettingsDataStore(private val context: Context) {
       prefs[Keys.ALERT_FAR] = next.alertDistanceFarMeters
       prefs[Keys.ALERT_NEAR] = next.alertDistanceNearMeters
       prefs[Keys.UPDATE_INTERVAL] = next.updateIntervalSeconds
+      prefs[Keys.BATTERY_OEM_CONFIRMED] = next.batteryOemConfirmed
     }
   }
 }
