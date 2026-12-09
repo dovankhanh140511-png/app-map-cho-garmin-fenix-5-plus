@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -29,6 +30,7 @@ import com.example.domain.model.WatchStatus
 import com.example.service.HudNavigationService
 import com.example.service.MapsNotificationListenerService
 import com.example.service.NavStateBus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,6 +67,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   val permissions: StateFlow<PermissionStatus> = _permissions.asStateFlow()
 
   private var simLoopJob: Job? = null
+  private var settingsSyncJob: Job? = null
 
   init {
     viewModelScope.launch {
@@ -78,11 +81,13 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     val app = getApplication<Application>()
     val status = readPermissionStatus(app, NavStateBus.settings.value.batteryOemConfirmed)
     _permissions.value = status
-    if (status.notificationAccess) {
-      MapsNotificationListenerService.tryRequestRebind(app)
-    }
-    if (status.bluetoothAccess) {
-      NavStateBus.refreshWatchConnection()
+    viewModelScope.launch(Dispatchers.IO) {
+      if (status.notificationAccess) {
+        MapsNotificationListenerService.tryRequestRebind(app)
+      }
+      if (status.bluetoothAccess) {
+        NavStateBus.refreshWatchConnection()
+      }
     }
   }
 
@@ -112,18 +117,24 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     } else if (hasLocationPerm) {
       _isSimAutoPlaying.value = false
       simLoopJob?.cancel()
-      HudNavigationService.start(ctx)
+      try {
+        HudNavigationService.start(ctx)
+      } catch (t: Throwable) {
+        NavStateBus.connectIqBridge.logDiagnostic("ERR", "Live GPS start error: ${t.message}", false)
+      }
     }
   }
 
   fun updateSettings(autoSync: Boolean = true, transform: (HudSettings) -> HudSettings) {
-    viewModelScope.launch {
-      NavStateBus.settingsStore.updateSettings(transform)
-      if (autoSync) {
-        delay(60L)
-        NavStateBus.pushToWatch()
+    settingsSyncJob?.cancel()
+    settingsSyncJob =
+      viewModelScope.launch {
+        NavStateBus.settingsStore.updateSettings(transform)
+        if (autoSync) {
+          delay(140L)
+          NavStateBus.pushToWatch()
+        }
       }
-    }
   }
 
   fun setLanguage(language: AppLanguage) = updateSettings(autoSync = false) { it.copy(language = language) }
@@ -143,6 +154,12 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setBatteryOemConfirmed(confirmed: Boolean) {
     updateSettings(autoSync = false) { it.copy(batteryOemConfirmed = confirmed) }
+    val ctx = getApplication<Application>()
+    Toast.makeText(
+      ctx,
+      if (confirmed) "Đã lưu xác nhận chạy nền ColorOS" else "Đã bỏ xác nhận thủ công",
+      Toast.LENGTH_SHORT,
+    ).show()
   }
 
   fun syncNowToWatch() {
@@ -224,8 +241,6 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun openBatterySettings(context: Context) {
-    // Open direct App Details first so ColorOS / OPPO shows App -> Battery -> Allow background activity
-    // and the 3-dot Restricted Settings toggle directly without getting stuck on generic lists.
     openAppDetailsSettings(context)
   }
 
@@ -250,6 +265,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
         }
       context.startActivity(intent)
     } catch (_: Throwable) {
+      Toast.makeText(context, "Không thể mở trang Cài đặt hệ thống", Toast.LENGTH_SHORT).show()
     }
   }
 

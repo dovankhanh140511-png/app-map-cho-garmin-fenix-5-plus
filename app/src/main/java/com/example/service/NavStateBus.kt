@@ -59,7 +59,9 @@ object NavStateBus {
       tripRepository = TripHistoryRepository(AppDatabase.getInstance(appCtx).tripHistoryDao())
       connectIqBridge = ConnectIqBridge(appCtx).apply {
         onWatchCommand = { cmd -> handleWatchCommand(cmd) }
-        initialize()
+      }
+      scope.launch {
+        connectIqBridge.initialize()
       }
       scope.launch {
         settingsStore.settingsFlow.collect { loaded ->

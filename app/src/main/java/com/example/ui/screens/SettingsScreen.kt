@@ -68,16 +68,20 @@ fun SettingsScreen(
   modifier: Modifier = Modifier,
 ) {
   val locationLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
       onRefreshPermissions()
+      val granted = res.values.any { it }
+      if (!granted) onOpenBatterySettings()
     }
   val bluetoothLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       onRefreshPermissions()
+      if (!granted) onOpenBatterySettings()
     }
   val postNotifLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       onRefreshPermissions()
+      if (!granted) onOpenBatterySettings()
     }
 
   LazyColumn(

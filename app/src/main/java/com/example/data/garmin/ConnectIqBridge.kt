@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.HudSettings
@@ -14,13 +16,18 @@ import com.example.domain.util.HudPacketCodec
 import com.garmin.android.connectiq.ConnectIQ
 import com.garmin.android.connectiq.IQApp
 import com.garmin.android.connectiq.IQDevice
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class ConnectIqBridge(private val appContext: Context) {
@@ -28,14 +35,22 @@ class ConnectIqBridge(private val appContext: Context) {
     // Must match garmin_app/manifest.xml id
     const val WATCH_APP_ID = "a7f3c9105b424e8a9c1d7e4b2a10f501"
     const val WATCH_APP_ID_HYPHEN = "a7f3c910-5b42-4e8a-9c1d-7e4b2a10f501"
+    private const val DISCOVERY_THROTTLE_MS = 2500L
   }
+
+  private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val mainHandler = Handler(Looper.getMainLooper())
 
   private var connectIQ: ConnectIQ? = null
   @Volatile private var activeDevice: IQDevice? = null
+  @Volatile private var registeredDeviceId: Long = -1L
   @Volatile private var isDeviceConnected = false
   @Volatile private var activeApp: IQApp = IQApp(WATCH_APP_ID)
   @Volatile private var isSdkReady = false
-  @Volatile private var isInitializing = false
+  private val isInitializing = AtomicBoolean(false)
+  private val isDiscovering = AtomicBoolean(false)
+  @Volatile private var lastDiscoveryMs: Long = 0L
+
   private val logCounter = AtomicLong(1L)
   private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -57,87 +72,104 @@ class ConnectIqBridge(private val appContext: Context) {
   }
 
   fun initialize() {
-    if (isSdkReady || isInitializing) return
+    if (isSdkReady) return
     if (!hasBluetoothPermission()) {
       _watchStatus.update {
         it.copy(
           connectionStatus = ConnectionStatus.ERROR,
-          lastAckSummary = "Missing BLUETOOTH_CONNECT permission",
+          lastAckSummary = "Thiếu quyền Bluetooth (BLUETOOTH_CONNECT)",
         )
       }
       logDiagnostic("SYS", "Thiếu quyền Bluetooth (BLUETOOTH_CONNECT) để kết nối Garmin Connect", false)
       return
     }
+    if (!isInitializing.compareAndSet(false, true)) return
 
-    try {
-      isInitializing = true
-      _watchStatus.update {
-        it.copy(
-          connectionStatus = ConnectionStatus.SEARCHING,
-          lastAckSummary = "Initializing Garmin Connect IQ SDK...",
-        )
-      }
-      val iq = ConnectIQ.getInstance(appContext, ConnectIQ.IQConnectType.WIRELESS)
-      connectIQ = iq
-      iq.initialize(
-        appContext,
-        false,
-        object : ConnectIQ.ConnectIQListener {
-          override fun onSdkReady() {
-            isInitializing = false
-            isSdkReady = true
-            logDiagnostic("SYS", "Connect IQ SDK ready", true)
-            discoverPairedWatch()
-          }
+    _watchStatus.update {
+      it.copy(
+        connectionStatus = ConnectionStatus.SEARCHING,
+        lastAckSummary = "Đang khởi tạo Garmin Connect IQ...",
+      )
+    }
 
-          override fun onInitializeError(status: ConnectIQ.IQSdkErrorStatus?) {
-            isInitializing = false
-            isSdkReady = false
-            val isGcmMissing = status == ConnectIQ.IQSdkErrorStatus.GCM_NOT_INSTALLED
-            _watchStatus.update {
-              it.copy(
-                connectionStatus =
-                  if (isGcmMissing) ConnectionStatus.GCM_NOT_INSTALLED
-                  else ConnectionStatus.READY_SIMULATED,
-                lastAckSummary =
-                  if (isGcmMissing) "Garmin Connect Mobile not installed"
-                  else "SDK status: ${status?.name ?: "PREVIEW"}",
+    // Initialize ConnectIQ on main looper without blocking caller, with safety timeout guard
+    mainHandler.post {
+      try {
+        val iq = ConnectIQ.getInstance(appContext, ConnectIQ.IQConnectType.WIRELESS)
+        connectIQ = iq
+        iq.initialize(
+          appContext,
+          false,
+          object : ConnectIQ.ConnectIQListener {
+            override fun onSdkReady() {
+              isInitializing.set(false)
+              isSdkReady = true
+              logDiagnostic("SYS", "Connect IQ SDK ready", true)
+              discoverPairedWatch(force = true)
+            }
+
+            override fun onInitializeError(status: ConnectIQ.IQSdkErrorStatus?) {
+              isInitializing.set(false)
+              isSdkReady = false
+              val isGcmMissing = status == ConnectIQ.IQSdkErrorStatus.GCM_NOT_INSTALLED
+              _watchStatus.update {
+                it.copy(
+                  connectionStatus =
+                    if (isGcmMissing) ConnectionStatus.GCM_NOT_INSTALLED
+                    else ConnectionStatus.READY_SIMULATED,
+                  lastAckSummary =
+                    if (isGcmMissing) "Chưa cài Garmin Connect Mobile"
+                    else "Studio Preview (${status?.name ?: "SIM"})",
+                )
+              }
+              logDiagnostic(
+                "SYS",
+                "ConnectIQ init: ${status?.name ?: "SIM_READY"} (Watch Studio active)",
+                !isGcmMissing,
               )
             }
-            logDiagnostic(
-              "SYS",
-              "ConnectIQ init error: ${status?.name ?: "SIM_READY"} (Watch Studio preview active)",
-              isGcmMissing.not(),
-            )
-          }
 
-          override fun onSdkShutDown() {
-            isInitializing = false
-            isSdkReady = false
-            isDeviceConnected = false
+            override fun onSdkShutDown() {
+              isInitializing.set(false)
+              isSdkReady = false
+              isDeviceConnected = false
+              registeredDeviceId = -1L
+              _watchStatus.update {
+                it.copy(
+                  connectionStatus = ConnectionStatus.READY_SIMULATED,
+                  lastAckSummary = "SDK disconnected",
+                )
+              }
+            }
+          },
+        )
+        // Safety fallback if GCM hangs without calling onSdkReady or onInitializeError
+        mainHandler.postDelayed({
+          if (isInitializing.compareAndSet(true, false) && !isSdkReady) {
             _watchStatus.update {
               it.copy(
                 connectionStatus = ConnectionStatus.READY_SIMULATED,
-                lastAckSummary = "SDK disconnected",
+                lastAckSummary = "Garmin Connect chưa phản hồi (Preview active)",
               )
             }
+            logDiagnostic("SYS", "Garmin Connect init timed out — falling back to Preview", false)
           }
-        },
-      )
-    } catch (t: Throwable) {
-      isInitializing = false
-      isSdkReady = false
-      _watchStatus.update {
-        it.copy(
-          connectionStatus = ConnectionStatus.READY_SIMULATED,
-          lastAckSummary = "Preview Mode (${t.javaClass.simpleName})",
+        }, 6000L)
+      } catch (t: Throwable) {
+        isInitializing.set(false)
+        isSdkReady = false
+        _watchStatus.update {
+          it.copy(
+            connectionStatus = ConnectionStatus.READY_SIMULATED,
+            lastAckSummary = "Preview Mode (${t.javaClass.simpleName})",
+          )
+        }
+        logDiagnostic(
+          "SYS",
+          "ConnectIQ bridge in local preview mode: ${t.message ?: t.javaClass.simpleName}",
+          true,
         )
       }
-      logDiagnostic(
-        "SYS",
-        "ConnectIQ bridge in local preview mode: ${t.message ?: t.javaClass.simpleName}",
-        true,
-      )
     }
   }
 
@@ -146,69 +178,82 @@ class ConnectIqBridge(private val appContext: Context) {
       _watchStatus.update {
         it.copy(
           connectionStatus = ConnectionStatus.ERROR,
-          lastAckSummary = "Missing BLUETOOTH_CONNECT permission",
+          lastAckSummary = "Thiếu quyền Bluetooth (BLUETOOTH_CONNECT)",
         )
       }
       return
     }
-    if (!isSdkReady && !isInitializing) {
+    if (!isSdkReady && !isInitializing.get()) {
       initialize()
     } else if (isSdkReady) {
-      discoverPairedWatch()
+      discoverPairedWatch(force = false)
     }
   }
 
-  fun discoverPairedWatch() {
+  fun discoverPairedWatch(force: Boolean = false) {
     val iq = connectIQ ?: return
     if (!isSdkReady || !hasBluetoothPermission()) return
-    try {
-      val connectedList = runCatching { iq.connectedDevices }.getOrNull().orEmpty()
-      val knownList = runCatching { iq.knownDevices }.getOrNull().orEmpty()
 
-      val fenix =
-        connectedList.firstOrNull { (it.friendlyName ?: "").contains("fenix", ignoreCase = true) }
-          ?: connectedList.firstOrNull()
-          ?: knownList.firstOrNull { (it.friendlyName ?: "").contains("fenix", ignoreCase = true) }
-          ?: knownList.firstOrNull()
+    val now = System.currentTimeMillis()
+    if (!force && (now - lastDiscoveryMs) < DISCOVERY_THROTTLE_MS) return
+    if (!isDiscovering.compareAndSet(false, true)) return
+    lastDiscoveryMs = now
 
-      if (fenix != null) {
-        activeDevice = fenix
-        val queriedStatus = runCatching { iq.getDeviceStatus(fenix) }.getOrNull() ?: fenix.status
-        val connected =
-          connectedList.any { it.deviceIdentifier == fenix.deviceIdentifier } ||
-            queriedStatus == IQDevice.IQDeviceStatus.CONNECTED
-        isDeviceConnected = connected
+    ioScope.launch {
+      try {
+        val connectedList = runCatching { iq.connectedDevices }.getOrNull().orEmpty()
+        val knownList = runCatching { iq.knownDevices }.getOrNull().orEmpty()
 
-        _watchStatus.update {
-          it.copy(
-            deviceName = fenix.friendlyName ?: "Garmin fēnix 5 Plus",
-            connectionStatus =
-              if (connected) ConnectionStatus.CONNECTED else ConnectionStatus.SEARCHING,
-            lastAckSummary =
-              if (connected) "Bluetooth connected (${queriedStatus?.name ?: "OK"})"
-              else "Paired device: ${queriedStatus?.name ?: "WAITING"}",
+        val fenix =
+          connectedList.firstOrNull { (it.friendlyName ?: "").contains("fenix", ignoreCase = true) }
+            ?: connectedList.firstOrNull()
+            ?: knownList.firstOrNull { (it.friendlyName ?: "").contains("fenix", ignoreCase = true) }
+            ?: knownList.firstOrNull()
+
+        if (fenix != null) {
+          activeDevice = fenix
+          val queriedStatus = runCatching { iq.getDeviceStatus(fenix) }.getOrNull() ?: fenix.status
+          val connected =
+            connectedList.any { it.deviceIdentifier == fenix.deviceIdentifier } ||
+              queriedStatus == IQDevice.IQDeviceStatus.CONNECTED
+          isDeviceConnected = connected
+
+          _watchStatus.update {
+            it.copy(
+              deviceName = fenix.friendlyName ?: "Garmin fēnix 5 Plus",
+              connectionStatus =
+                if (connected) ConnectionStatus.CONNECTED else ConnectionStatus.SEARCHING,
+              lastAckSummary =
+                if (connected) "Bluetooth đã kết nối (${queriedStatus?.name ?: "OK"})"
+                else "Đã ghép đôi: ${queriedStatus?.name ?: "WAITING"}",
+            )
+          }
+          logDiagnostic(
+            "SYS",
+            "Device '${fenix.friendlyName}' status=${queriedStatus?.name ?: "UNKNOWN"} (connected=${connectedList.size}, known=${knownList.size})",
+            connected,
           )
+          if (registeredDeviceId != fenix.deviceIdentifier) {
+            registeredDeviceId = fenix.deviceIdentifier
+            registerListeners(iq, fenix)
+          }
+          probeWatchApp(iq, fenix, WATCH_APP_ID, tryHyphenFallback = true)
+        } else {
+          isDeviceConnected = false
+          _watchStatus.update {
+            it.copy(
+              connectionStatus = ConnectionStatus.READY_SIMULATED,
+              lastAckSummary = "Không thấy đồng hồ trong Garmin Connect",
+              watchAppInstalled = null,
+            )
+          }
+          logDiagnostic("SYS", "No paired watch found via Garmin Connect (known=0)", false)
         }
-        logDiagnostic(
-          "SYS",
-          "Device '${fenix.friendlyName}' status=${queriedStatus?.name ?: "UNKNOWN"} (connected=${connectedList.size}, known=${knownList.size})",
-          connected,
-        )
-        registerListeners(iq, fenix)
-        probeWatchApp(iq, fenix, WATCH_APP_ID, tryHyphenFallback = true)
-      } else {
-        isDeviceConnected = false
-        _watchStatus.update {
-          it.copy(
-            connectionStatus = ConnectionStatus.READY_SIMULATED,
-            lastAckSummary = "No Garmin watch found in Garmin Connect",
-            watchAppInstalled = null,
-          )
-        }
-        logDiagnostic("SYS", "No paired watch found via Garmin Connect (known=0)", false)
+      } catch (t: Throwable) {
+        logDiagnostic("ERR", "Device discovery failed: ${t.message}", false)
+      } finally {
+        isDiscovering.set(false)
       }
-    } catch (t: Throwable) {
-      logDiagnostic("ERR", "Device discovery failed: ${t.message}", false)
     }
   }
 
@@ -241,7 +286,6 @@ class ConnectIqBridge(private val appContext: Context) {
             if (tryHyphenFallback && appId == WATCH_APP_ID) {
               probeWatchApp(iq, device, WATCH_APP_ID_HYPHEN, tryHyphenFallback = false)
             } else {
-              // Keep WATCH_APP_ID fallback for sideloaded .prg builds
               activeApp = IQApp(WATCH_APP_ID)
               _watchStatus.update { it.copy(watchAppInstalled = false) }
               registerAppMessageListener(iq, device, IQApp(WATCH_APP_ID))
@@ -277,7 +321,7 @@ class ConnectIqBridge(private val appContext: Context) {
         }
         logDiagnostic("BLE", "Watch state -> ${newStatus.name}", isConn)
         if (isConn) {
-          probeWatchApp(iq, dev, WATCH_APP_ID, tryHyphenFallback = true)
+          ioScope.launch { probeWatchApp(iq, dev, WATCH_APP_ID, tryHyphenFallback = true) }
         }
       }
 
@@ -321,23 +365,37 @@ class ConnectIqBridge(private val appContext: Context) {
     val iq = connectIQ
     val device = activeDevice
     if (iq == null || !isSdkReady || device == null) {
-      logDiagnostic("ERR", "Cannot open watch app: watch not connected via Garmin Connect", false)
+      val reason =
+        if (!hasBluetoothPermission()) "Thiếu quyền Bluetooth — mở tab Hệ thống để cấp"
+        else "Chưa kết nối Garmin Connect — mở app fēnix HUD thủ công trên đồng hồ"
+      _watchStatus.update {
+        it.copy(lastHeartbeatText = nowStr(), lastAckSummary = reason)
+      }
+      logDiagnostic("ERR", reason, false)
       return
     }
-    try {
-      iq.openApplication(device, activeApp) { _, _, status ->
-        val ok = status == ConnectIQ.IQOpenApplicationStatus.PROMPT_SHOWN_ON_DEVICE ||
-          status == ConnectIQ.IQOpenApplicationStatus.APP_IS_ALREADY_RUNNING
-        logDiagnostic("SYS", "openApplication -> ${status?.name ?: "NULL"}", ok)
+    _watchStatus.update {
+      it.copy(lastHeartbeatText = nowStr(), lastAckSummary = "Đang gửi lệnh mở app đồng hồ...")
+    }
+    ioScope.launch {
+      try {
+        iq.openApplication(device, activeApp) { _, _, status ->
+          val ok = status == ConnectIQ.IQOpenApplicationStatus.PROMPT_SHOWN_ON_DEVICE ||
+            status == ConnectIQ.IQOpenApplicationStatus.APP_IS_ALREADY_RUNNING
+          logDiagnostic("SYS", "openApplication -> ${status?.name ?: "NULL"}", ok)
+          _watchStatus.update {
+            it.copy(
+              lastHeartbeatText = nowStr(),
+              lastAckSummary = "Open Watch App: ${status?.name ?: "SENT"}",
+            )
+          }
+        }
+      } catch (t: Throwable) {
+        logDiagnostic("ERR", "openApplication error: ${t.message}", false)
         _watchStatus.update {
-          it.copy(
-            lastHeartbeatText = nowStr(),
-            lastAckSummary = "Open Watch App: ${status?.name ?: "SENT"}",
-          )
+          it.copy(lastAckSummary = "Open App error: ${t.message}")
         }
       }
-    } catch (t: Throwable) {
-      logDiagnostic("ERR", "openApplication error: ${t.message}", false)
     }
   }
 
@@ -354,38 +412,40 @@ class ConnectIqBridge(private val appContext: Context) {
 
     if (iq != null && isSdkReady && watchConnected) {
       val targetDevice = device ?: return
-      try {
-        iq.sendMessage(targetDevice, activeApp, encoded.payload) { _, _, status ->
-          val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
-          _watchStatus.update {
-            it.copy(
-              packetsSent = it.packetsSent + 1,
-              lastHeartbeatText = nowStr(),
-              lastAckSummary =
-                if (ok) "BLE ACK (${encoded.estimatedBytes}B)"
-                else "BLE ${status.name} — hãy mở app fēnix HUD trên đồng hồ",
+      ioScope.launch {
+        try {
+          iq.sendMessage(targetDevice, activeApp, encoded.payload) { _, _, status ->
+            val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
+            _watchStatus.update {
+              it.copy(
+                packetsSent = it.packetsSent + 1,
+                lastHeartbeatText = nowStr(),
+                lastAckSummary =
+                  if (ok) "BLE ACK (${encoded.estimatedBytes}B)"
+                  else "BLE ${status.name} — hãy mở app fēnix HUD trên đồng hồ",
+              )
+            }
+            appendLog(
+              direction = "TX ->",
+              summary = if (ok) summary else "$summary [${status.name}]",
+              byteSize = encoded.estimatedBytes,
+              speedKmh = telemetry.speedKmh,
+              segmentCount = encoded.segmentCount,
+              success = ok,
             )
           }
+        } catch (t: Throwable) {
           appendLog(
-            direction = "TX ->",
-            summary = if (ok) summary else "$summary [${status.name}]",
+            direction = "ERR",
+            summary = "BLE send error: ${t.message}",
             byteSize = encoded.estimatedBytes,
             speedKmh = telemetry.speedKmh,
             segmentCount = encoded.segmentCount,
-            success = ok,
+            success = false,
           )
         }
-        return
-      } catch (t: Throwable) {
-        appendLog(
-          direction = "ERR",
-          summary = "BLE send error: ${t.message}",
-          byteSize = encoded.estimatedBytes,
-          speedKmh = telemetry.speedKmh,
-          segmentCount = encoded.segmentCount,
-          success = false,
-        )
       }
+      return
     }
 
     // Studio Preview / local virtual transport loop
@@ -417,30 +477,36 @@ class ConnectIqBridge(private val appContext: Context) {
     val iq = connectIQ
     val device = activeDevice
     if (iq != null && isSdkReady && device != null) {
-      try {
-        iq.sendMessage(device, activeApp, pingPayload) { _, _, status ->
-          val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
-          appendLog(
-            direction = "PING ->",
-            summary = "Watch ping: ${status.name} (appId=${activeApp.applicationId})",
-            byteSize = 24,
-            speedKmh = 0,
-            segmentCount = 0,
-            success = ok,
-          )
-          _watchStatus.update {
-            it.copy(
-              lastHeartbeatText = nowStr(),
-              lastAckSummary =
-                if (ok) "Ping OK -> kiểm tra rung trên đồng hồ"
-                else "Ping ${status.name} (mở app trên đồng hồ rồi thử lại)",
-            )
-          }
-        }
-        return
-      } catch (t: Throwable) {
-        logDiagnostic("ERR", "Ping send exception: ${t.message}", false)
+      _watchStatus.update {
+        it.copy(lastHeartbeatText = nowStr(), lastAckSummary = "Đang gửi Ping BLE...")
       }
+      ioScope.launch {
+        try {
+          iq.sendMessage(device, activeApp, pingPayload) { _, _, status ->
+            val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
+            appendLog(
+              direction = "PING ->",
+              summary = "Watch ping: ${status.name} (appId=${activeApp.applicationId})",
+              byteSize = 24,
+              speedKmh = 0,
+              segmentCount = 0,
+              success = ok,
+            )
+            _watchStatus.update {
+              it.copy(
+                packetsSent = it.packetsSent + 1,
+                lastHeartbeatText = nowStr(),
+                lastAckSummary =
+                  if (ok) "Ping OK -> kiểm tra rung trên đồng hồ"
+                  else "Ping ${status.name} (mở app trên đồng hồ rồi thử lại)",
+              )
+            }
+          }
+        } catch (t: Throwable) {
+          logDiagnostic("ERR", "Ping send exception: ${t.message}", false)
+        }
+      }
+      return
     }
     _watchStatus.update {
       it.copy(
@@ -471,8 +537,10 @@ class ConnectIqBridge(private val appContext: Context) {
   }
 
   fun reconnect() {
-    shutdown()
-    initialize()
+    ioScope.launch {
+      shutdownInternal()
+      initialize()
+    }
   }
 
   fun clearLogs() {
@@ -480,13 +548,19 @@ class ConnectIqBridge(private val appContext: Context) {
   }
 
   fun shutdown() {
+    ioScope.launch { shutdownInternal() }
+  }
+
+  private fun shutdownInternal() {
     try {
       connectIQ?.shutdown(appContext)
     } catch (_: Throwable) {
     }
-    isInitializing = false
+    isInitializing.set(false)
+    isDiscovering.set(false)
     isSdkReady = false
     isDeviceConnected = false
+    registeredDeviceId = -1L
   }
 
   private fun appendLog(

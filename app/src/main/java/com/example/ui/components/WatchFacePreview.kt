@@ -611,6 +611,8 @@ fun FenixWatchPreview(
   }
 }
 
+private val sharedWatchTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
 private fun DrawScope.drawWatchText(
   text: String,
   x: Float,
@@ -620,14 +622,11 @@ private fun DrawScope.drawWatchText(
   bold: Boolean,
 ) {
   drawContext.canvas.nativeCanvas.apply {
-    val paint =
-      Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        this.color = color.toArgb()
-        this.textSize = textSizePx
-        this.textAlign = Paint.Align.CENTER
-        this.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-      }
-    drawText(text, x, y, paint)
+    sharedWatchTextPaint.color = color.toArgb()
+    sharedWatchTextPaint.textSize = textSizePx
+    sharedWatchTextPaint.textAlign = Paint.Align.CENTER
+    sharedWatchTextPaint.typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    drawText(text, x, y, sharedWatchTextPaint)
   }
 }
 

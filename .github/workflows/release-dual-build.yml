@@ -60,19 +60,25 @@ jobs:
           gradle :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk android-navigation-iq.apk
 
-      - name: Generate Garmin developer signing key
+      - name: Prepare Garmin developer signing key
+        env:
+          GARMIN_KEY_B64: ${{ secrets.GARMIN_DEVELOPER_KEY_DER }}
         run: |
-          openssl genrsa -out developer_key.pem 4096
-          openssl pkcs8 -topk8 -inform PEM -outform DER -in developer_key.pem -out developer_key.der -nocrypt
+          if [ -n "$GARMIN_KEY_B64" ]; then
+            echo "$GARMIN_KEY_B64" | base64 --decode > developer_key.der
+          else
+            openssl genrsa -out developer_key.pem 4096
+            openssl pkcs8 -topk8 -inform PEM -outform DER -in developer_key.pem -out developer_key.der -nocrypt
+          fi
 
-      - name: Build Garmin fenix 5 Plus PRG
+      - name: Build Garmin fenix 5 Plus PRG and IQ package
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
             --entrypoint bash \
             ghcr.io/matco/connectiq-tester:latest \
-            -lc "monkeyc -d fenix5plus -f garmin_app/monkey.jungle -o NavigationIQ-fenix5plus.prg -y developer_key.der -w"
+            -lc "monkeyc -d fenix5plus -f garmin_app/monkey.jungle -o NavigationIQ-fenix5plus.prg -y developer_key.der -w && monkeyc -e -r -f garmin_app/monkey.jungle -o NavigationIQ-fenix5plus.iq -y developer_key.der -w"
 
       - name: Compute next semantic release tag
         id: next_tag
@@ -88,7 +94,7 @@ jobs:
           fi
           echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub Release with APK and PRG
+      - name: Create GitHub Release with APK, PRG, and IQ
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.next_tag.outputs.tag }}
@@ -97,3 +103,4 @@ jobs:
           files: |
             android-navigation-iq.apk
             NavigationIQ-fenix5plus.prg
+            NavigationIQ-fenix5plus.iq
