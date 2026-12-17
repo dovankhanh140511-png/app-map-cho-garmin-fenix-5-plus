@@ -77,7 +77,11 @@ object HudPacketCodec {
     }
   }
 
-  fun buildWatchPayload(telemetry: NavTelemetry, settings: HudSettings): EncodedPacket {
+  fun buildWatchPayload(
+    telemetry: NavTelemetry,
+    settings: HudSettings,
+    includeRoads: Boolean = true,
+  ): EncodedPacket {
     val streetForWatch = VietnameseTextUtils.formatStreetForWatch(
       telemetry.streetName,
       settings.stripVietnameseAccents,
@@ -86,6 +90,8 @@ object HudPacketCodec {
     val distText = formatDistanceShort(telemetry.distanceToTurnMeters)
     val displaySpeed = convertSpeed(telemetry.speedKmh, settings.speedUnit)
     val progressPct = (telemetry.progressFraction.coerceIn(0f, 1f) * 100f).roundToInt()
+    val headingDeg = ((telemetry.bearingDeg.roundToInt() % 360) + 360) % 360
+    val turnDelta = telemetry.headingDeltaDeg.roundToInt().coerceIn(-45, 45)
 
     val basePayload = hashMapOf<String, Any>(
       "m" to telemetry.maneuver.code,
@@ -104,6 +110,9 @@ object HudPacketCodec {
       "vf" to settings.alertDistanceFarMeters,
       "vn" to settings.alertDistanceNearMeters,
       "zm" to settings.mapZoomRadiusMeters,
+      "hd" to headingDeg,
+      "td" to turnDelta,
+      "pm" to 0,
     )
 
     // Estimate fixed overhead: each key ~4 bytes + int 5 bytes or string length+3
@@ -116,9 +125,10 @@ object HudPacketCodec {
       }
     }
 
-    val packedSegments = ArrayList<Int>(MAX_SEGMENTS * 4)
     var includedCount = 0
-    if (settings.showVectorMap) {
+    var primaryMask = 0
+    if (includeRoads && settings.showVectorMap) {
+      val packedSegments = ArrayList<Int>(MAX_SEGMENTS * 4)
       val budgetForRoads = (MAX_PACKET_BYTES - fixedBytes - 8).coerceAtLeast(0)
       // Each segment is 4 ints (~4 * 4 bytes = 16 bytes in CIQ binary serialization)
       val maxByBudget = (budgetForRoads / 16).coerceIn(0, MAX_SEGMENTS)
@@ -128,12 +138,27 @@ object HudPacketCodec {
         packedSegments.add(seg.y1.coerceIn(0, 240))
         packedSegments.add(seg.x2.coerceIn(0, 240))
         packedSegments.add(seg.y2.coerceIn(0, 240))
+        if (seg.isPrimary) {
+          primaryMask = primaryMask or (1 shl includedCount)
+        }
         includedCount++
       }
+      basePayload["pm"] = primaryMask
+      basePayload["rd"] = packedSegments
+    } else if (settings.showVectorMap) {
+      // Preserve primary mask for cached roads on watch
+      for (seg in telemetry.vectorRoads.take(MAX_SEGMENTS)) {
+        if (seg.isPrimary) {
+          primaryMask = primaryMask or (1 shl includedCount)
+        }
+        includedCount++
+      }
+      basePayload["pm"] = primaryMask
+      includedCount = 0
     }
 
-    basePayload["rd"] = packedSegments
-    val totalBytes = fixedBytes + 6 + (includedCount * 16)
+    val roadBytes = if (includeRoads && settings.showVectorMap) 6 + (includedCount * 16) else 0
+    val totalBytes = fixedBytes + roadBytes
     return EncodedPacket(
       payload = basePayload,
       estimatedBytes = totalBytes,

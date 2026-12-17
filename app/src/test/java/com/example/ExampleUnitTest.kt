@@ -17,7 +17,12 @@ class ExampleUnitTest {
     val roads =
       SimulatedRoadGenerator.buildScenarioRoads(SimScenario.URBAN_RIGHT, 10.7745, 106.7034, 120)
     val projected = VectorMapProjector.projectRoadsHeadingUp(roads, 10.7745, 106.7034, 0f, 200)
-    val telemetry = NavTelemetry(streetName = "Đường Nguyễn Huệ", vectorRoads = projected)
+    val telemetry = NavTelemetry(
+      streetName = "Đường Nguyễn Huệ",
+      bearingDeg = 135f,
+      headingDeltaDeg = 22f,
+      vectorRoads = projected,
+    )
     val encoded =
       HudPacketCodec.buildWatchPayload(telemetry, HudSettings(stripVietnameseAccents = true))
 
@@ -26,6 +31,39 @@ class ExampleUnitTest {
     assertTrue("Projected roads should not be empty", projected.isNotEmpty())
     assertEquals("Duong Nguyen Hue", encoded.payload["st"])
     assertEquals("Duong Nguyen Hue", VietnameseTextUtils.stripAccents("Đường Nguyễn Huệ"))
+    assertEquals(135, encoded.payload["hd"])
+    assertEquals(22, encoded.payload["td"])
+    assertTrue("Primary road bitmask should be set", (encoded.payload["pm"] as Int) > 0)
+  }
+
+  @Test
+  fun `delta packet omits unchanged road array for lower BLE latency`() {
+    val roads =
+      SimulatedRoadGenerator.buildScenarioRoads(SimScenario.URBAN_RIGHT, 10.7745, 106.7034, 120)
+    val projected = VectorMapProjector.projectRoadsHeadingUp(roads, 10.7745, 106.7034, 0f, 200)
+    val telemetry = NavTelemetry(
+      streetName = "Le Loi",
+      bearingDeg = 90f,
+      vectorRoads = projected,
+    )
+    val full = HudPacketCodec.buildWatchPayload(
+      telemetry = telemetry,
+      settings = HudSettings(),
+      includeRoads = true,
+    )
+    val delta = HudPacketCodec.buildWatchPayload(
+      telemetry = telemetry,
+      settings = HudSettings(),
+      includeRoads = false,
+    )
+
+    assertEquals(0, delta.segmentCount)
+    assertTrue("Delta packet should omit 'rd'", !delta.payload.containsKey("rd"))
+    assertTrue("Delta packet should keep 'pm'", delta.payload.containsKey("pm"))
+    assertTrue(
+      "Delta packet (${delta.estimatedBytes}B) should be smaller than full (${full.estimatedBytes}B)",
+      delta.estimatedBytes < full.estimatedBytes && delta.estimatedBytes <= 230,
+    )
   }
 
   @Test

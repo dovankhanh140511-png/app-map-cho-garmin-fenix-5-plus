@@ -248,8 +248,8 @@ object VectorMapProjector {
 class OverpassEngine {
   private val client =
     OkHttpClient.Builder()
-      .connectTimeout(6, TimeUnit.SECONDS)
-      .readTimeout(10, TimeUnit.SECONDS)
+      .connectTimeout(4, TimeUnit.SECONDS)
+      .readTimeout(6, TimeUnit.SECONDS)
       .build()
 
   private val endpoints =
@@ -258,64 +258,86 @@ class OverpassEngine {
       "https://overpass.kumi.systems/api/interpreter",
     )
 
-  private var cachedLat: Double? = null
-  private var cachedLon: Double? = null
-  private var cachedRoads: List<RoadPolyline> = emptyList()
-  private var lastFetchMs: Long = 0L
+  @Volatile private var cachedLat: Double? = null
+  @Volatile private var cachedLon: Double? = null
+  @Volatile private var cachedRoads: List<RoadPolyline> = emptyList()
+  @Volatile private var lastFetchMs: Long = 0L
+  @Volatile private var lastFailureMs: Long = 0L
+  @Volatile private var preferredEndpointIdx: Int = 0
+  private val isFetching = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  fun getCachedRoadsSnapshot(): List<RoadPolyline> = cachedRoads
+
+  fun needsRefresh(lat: Double, lon: Double): Boolean {
+    val now = System.currentTimeMillis()
+    if (now - lastFailureMs < 12_000L) return false
+    val prevLat = cachedLat
+    val prevLon = cachedLon
+    if (prevLat == null || prevLon == null || cachedRoads.isEmpty()) return true
+    val moved = VectorMapProjector.distanceMeters(prevLat, prevLon, lat, lon)
+    return moved >= 220.0 || (now - lastFetchMs) >= 120_000L
+  }
 
   suspend fun getRoadsNear(
     lat: Double,
     lon: Double,
-    fetchRadiusMeters: Int = 350,
+    fetchRadiusMeters: Int = 480,
   ): Result<List<RoadPolyline>> =
     withContext(Dispatchers.IO) {
-      val prevLat = cachedLat
-      val prevLon = cachedLon
-      if (prevLat != null && prevLon != null && cachedRoads.isNotEmpty()) {
-        val moved = VectorMapProjector.distanceMeters(prevLat, prevLon, lat, lon)
-        if (moved < 150.0 && (System.currentTimeMillis() - lastFetchMs) < 90_000L) {
-          return@withContext Result.success(cachedRoads)
-        }
+      if (!needsRefresh(lat, lon)) {
+        return@withContext Result.success(cachedRoads)
+      }
+      if (!isFetching.compareAndSet(false, true)) {
+        return@withContext Result.success(cachedRoads)
       }
 
-      val query =
-        """
-        [out:json][timeout:10];
-        way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|cycleway|service)$"](around:$fetchRadiusMeters,$lat,$lon);
-        out geom;
-        """.trimIndent()
+      try {
+        val query =
+          """
+          [out:json][timeout:6];
+          way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|cycleway|service)$"](around:$fetchRadiusMeters,$lat,$lon);
+          out geom;
+          """.trimIndent()
 
-      var lastError: Throwable? = null
-      for (endpoint in endpoints) {
-        try {
-          val body = "data=$query".toRequestBody("application/x-www-form-urlencoded".toMediaType())
-          val request =
-            Request.Builder()
-              .url(endpoint)
-              .post(body)
-              .header("User-Agent", "FenixHudEbikeCompanion/1.0")
-              .build()
+        var lastError: Throwable? = null
+        val startIdx = preferredEndpointIdx
+        for (offset in endpoints.indices) {
+          val idx = (startIdx + offset) % endpoints.size
+          val endpoint = endpoints[idx]
+          try {
+            val body = "data=$query".toRequestBody("application/x-www-form-urlencoded".toMediaType())
+            val request =
+              Request.Builder()
+                .url(endpoint)
+                .post(body)
+                .header("User-Agent", "FenixHudEbikeCompanion/1.1")
+                .build()
 
-          client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-              throw IllegalStateException("Overpass HTTP ${resp.code}")
+            client.newCall(request).execute().use { resp ->
+              if (!resp.isSuccessful) {
+                throw IllegalStateException("Overpass HTTP ${resp.code}")
+              }
+              val raw = resp.body?.string().orEmpty()
+              val parsed = parseOverpassJson(raw)
+              cachedLat = lat
+              cachedLon = lon
+              cachedRoads = parsed
+              lastFetchMs = System.currentTimeMillis()
+              preferredEndpointIdx = idx
+              return@withContext Result.success(parsed)
             }
-            val raw = resp.body?.string().orEmpty()
-            val parsed = parseOverpassJson(raw)
-            cachedLat = lat
-            cachedLon = lon
-            cachedRoads = parsed
-            lastFetchMs = System.currentTimeMillis()
-            return@withContext Result.success(parsed)
+          } catch (t: Throwable) {
+            lastError = t
           }
-        } catch (t: Throwable) {
-          lastError = t
         }
-      }
-      if (cachedRoads.isNotEmpty()) {
-        Result.success(cachedRoads)
-      } else {
-        Result.failure(lastError ?: IllegalStateException("Overpass request failed"))
+        lastFailureMs = System.currentTimeMillis()
+        if (cachedRoads.isNotEmpty()) {
+          Result.success(cachedRoads)
+        } else {
+          Result.failure(lastError ?: IllegalStateException("Overpass request failed"))
+        }
+      } finally {
+        isFetching.set(false)
       }
     }
 

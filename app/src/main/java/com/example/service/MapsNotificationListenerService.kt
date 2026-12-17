@@ -1,15 +1,22 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.content.ContextCompat
 import com.example.domain.model.ManeuverType
 import java.util.Locale
 import java.util.regex.Pattern
+import kotlin.math.abs
 
 class MapsNotificationListenerService : NotificationListenerService() {
   companion object {
@@ -29,6 +36,9 @@ class MapsNotificationListenerService : NotificationListenerService() {
   }
 
   private var lastMapsLogMs = 0L
+  private var lastAutoStartAttemptMs = 0L
+  private var lastNotifSig: String = ""
+  private var lastNotifSentMs = 0L
 
   override fun onCreate() {
     super.onCreate()
@@ -59,8 +69,16 @@ class MapsNotificationListenerService : NotificationListenerService() {
 
     if (title.isBlank() && text.isBlank() && bigText.isBlank() && subText.isBlank()) return
 
+    ensureLiveTrackingStarted()
+
     val combined = "$title $titleBig $text $bigText $subText".lowercase(Locale.getDefault())
-    val maneuver = detectManeuver(combined)
+    var maneuver = detectManeuver(combined)
+    if (maneuver == ManeuverType.STRAIGHT) {
+      classifyNotificationArrowIcon(notification)?.let { iconManeuver ->
+        maneuver = iconManeuver
+      }
+    }
+
     val (distMeters, distLabel) =
       parseDistanceOrNull(title)
         ?: parseDistanceOrNull(text)
@@ -75,6 +93,13 @@ class MapsNotificationListenerService : NotificationListenerService() {
     val continueAction = findContinueAction(notification)
 
     val now = System.currentTimeMillis()
+    val sig = "${maneuver.code}|$distMeters|$streetName"
+    if (sig == lastNotifSig && (now - lastNotifSentMs) < 1200L) {
+      return
+    }
+    lastNotifSig = sig
+    lastNotifSentMs = now
+
     if (now - lastMapsLogMs > 4000L) {
       lastMapsLogMs = now
       NavStateBus.connectIqBridge.logDiagnostic(
@@ -95,10 +120,31 @@ class MapsNotificationListenerService : NotificationListenerService() {
     )
   }
 
+  private fun ensureLiveTrackingStarted() {
+    if (NavStateBus.isLiveTrackingActive.value) return
+    val now = System.currentTimeMillis()
+    if (now - lastAutoStartAttemptMs < 15_000L) return
+    lastAutoStartAttemptMs = now
+
+    val hasFine =
+      ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    val hasCoarse =
+      ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasFine && !hasCoarse) return
+
+    try {
+      HudNavigationService.start(applicationContext)
+    } catch (_: Throwable) {
+    }
+  }
+
   private fun detectManeuver(lowerText: String): ManeuverType {
     return when {
       lowerText.contains("vòng xuyến") ||
         lowerText.contains("vòng xoay") ||
+        lowerText.contains("lối ra thứ") ||
         lowerText.contains("roundabout") ||
         lowerText.contains("rotary") -> ManeuverType.ROUNDABOUT
 
@@ -108,16 +154,27 @@ class MapsNotificationListenerService : NotificationListenerService() {
 
       lowerText.contains("chếch sang phải") ||
         lowerText.contains("rẽ nhẹ phải") ||
+        lowerText.contains("giữ bên phải") ||
         lowerText.contains("slight right") ||
         lowerText.contains("keep right") -> ManeuverType.SLIGHT_RIGHT
 
       lowerText.contains("chếch sang trái") ||
         lowerText.contains("rẽ nhẹ trái") ||
+        lowerText.contains("giữ bên trái") ||
         lowerText.contains("slight left") ||
         lowerText.contains("keep left") -> ManeuverType.SLIGHT_LEFT
 
-      lowerText.contains("rẽ phải") || lowerText.contains("turn right") -> ManeuverType.RIGHT
-      lowerText.contains("rẽ trái") || lowerText.contains("turn left") -> ManeuverType.LEFT
+      lowerText.contains("rẽ phải") ||
+        lowerText.contains("quẹo phải") ||
+        lowerText.contains("sang phải") ||
+        lowerText.contains("bên phải") ||
+        lowerText.contains("turn right") -> ManeuverType.RIGHT
+
+      lowerText.contains("rẽ trái") ||
+        lowerText.contains("quẹo trái") ||
+        lowerText.contains("sang trái") ||
+        lowerText.contains("bên trái") ||
+        lowerText.contains("turn left") -> ManeuverType.LEFT
 
       lowerText.contains("đã đến") ||
         lowerText.contains("điểm đến") ||
@@ -125,6 +182,73 @@ class MapsNotificationListenerService : NotificationListenerService() {
         lowerText.contains("destination") -> ManeuverType.DESTINATION
 
       else -> ManeuverType.STRAIGHT
+    }
+  }
+
+  private fun classifyNotificationArrowIcon(notification: Notification): ManeuverType? {
+    var bmp: Bitmap? = null
+    return try {
+      val icon = notification.getLargeIcon() ?: return null
+      val drawable = icon.loadDrawable(this) ?: return null
+      val size = 32
+      val created = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+      bmp = created
+      val canvas = Canvas(created)
+      drawable.setBounds(0, 0, size, size)
+      drawable.draw(canvas)
+
+      val cornerAlpha = Color.alpha(created.getPixel(1, 1))
+      val useAlphaMask = cornerAlpha < 64
+
+      var topSumX = 0f
+      var topCount = 0
+      var botSumX = 0f
+      var botCount = 0
+      var upperLeft = 0
+      var upperRight = 0
+
+      for (y in 2 until size - 2) {
+        for (x in 2 until size - 2) {
+          val px = created.getPixel(x, y)
+          val alpha = Color.alpha(px)
+          val isFg =
+            if (useAlphaMask) {
+              alpha > 96
+            } else {
+              val lum =
+                (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
+              alpha > 128 && lum > 195
+            }
+          if (!isFg) continue
+
+          if (y < size / 2) {
+            topSumX += x
+            topCount++
+            if (x < size / 2 - 2) upperLeft++ else if (x > size / 2 + 2) upperRight++
+          } else {
+            botSumX += x
+            botCount++
+          }
+        }
+      }
+
+      if (topCount < 10 || botCount < 6) return null
+      val topCx = topSumX / topCount
+      val botCx = botSumX / botCount
+      val shift = topCx - botCx
+
+      when {
+        shift >= 4.2f || (upperRight > upperLeft * 2 + 6 && shift > 2.2f) -> ManeuverType.RIGHT
+        shift <= -4.2f || (upperLeft > upperRight * 2 + 6 && shift < -2.2f) -> ManeuverType.LEFT
+        shift >= 2.2f -> ManeuverType.SLIGHT_RIGHT
+        shift <= -2.2f -> ManeuverType.SLIGHT_LEFT
+        abs(shift) < 1.6f -> ManeuverType.STRAIGHT
+        else -> null
+      }
+    } catch (_: Throwable) {
+      null
+    } finally {
+      bmp?.recycle()
     }
   }
 

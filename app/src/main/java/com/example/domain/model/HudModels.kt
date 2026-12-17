@@ -128,6 +128,7 @@ data class NavTelemetry(
   val progressFraction: Float = 0.42f,
   val speedKmh: Int = 24,
   val bearingDeg: Float = 28f,
+  val headingDeltaDeg: Float = 0f,
   val latitude: Double = 10.7745,
   val longitude: Double = 106.7034,
   val isSimulated: Boolean = true,

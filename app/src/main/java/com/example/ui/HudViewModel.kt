@@ -211,6 +211,14 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun openGoogleMaps(context: Context) {
+    if (!isLiveTrackingActive.value && _permissions.value.locationAccess) {
+      _isSimAutoPlaying.value = false
+      simLoopJob?.cancel()
+      try {
+        HudNavigationService.start(context.applicationContext)
+      } catch (_: Throwable) {
+      }
+    }
     try {
       val launchIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps")
       if (launchIntent != null) {

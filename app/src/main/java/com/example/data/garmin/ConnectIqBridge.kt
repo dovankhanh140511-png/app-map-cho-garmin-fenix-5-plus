@@ -49,6 +49,13 @@ class ConnectIqBridge(private val appContext: Context) {
   @Volatile private var isSdkReady = false
   private val isInitializing = AtomicBoolean(false)
   private val isDiscovering = AtomicBoolean(false)
+  private val isTxInFlight = AtomicBoolean(false)
+  @Volatile private var txStartedAtMs: Long = 0L
+  @Volatile private var pendingTx: Pair<NavTelemetry, HudSettings>? = null
+  @Volatile private var lastSentSemanticKey: String = ""
+  @Volatile private var lastSentRoadsHash: Int = 0
+  @Volatile private var lastSentAtMs: Long = 0L
+  @Volatile private var packetsSinceRoadSync: Int = 0
   @Volatile private var lastDiscoveryMs: Long = 0L
 
   private val logCounter = AtomicLong(1L)
@@ -321,6 +328,8 @@ class ConnectIqBridge(private val appContext: Context) {
         }
         logDiagnostic("BLE", "Watch state -> ${newStatus.name}", isConn)
         if (isConn) {
+          lastSentRoadsHash = 0
+          lastSentSemanticKey = ""
           ioScope.launch { probeWatchApp(iq, dev, WATCH_APP_ID, tryHyphenFallback = true) }
         }
       }
@@ -400,11 +409,6 @@ class ConnectIqBridge(private val appContext: Context) {
   }
 
   fun sendTelemetryPacket(telemetry: NavTelemetry, settings: HudSettings) {
-    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings)
-    val speedDisp = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
-    val summary =
-      "${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
-
     val iq = connectIQ
     val device = activeDevice
     val watchConnected =
@@ -412,43 +416,21 @@ class ConnectIqBridge(private val appContext: Context) {
 
     if (iq != null && isSdkReady && watchConnected) {
       val targetDevice = device ?: return
-      ioScope.launch {
-        try {
-          iq.sendMessage(targetDevice, activeApp, encoded.payload) { _, _, status ->
-            val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
-            _watchStatus.update {
-              it.copy(
-                packetsSent = it.packetsSent + 1,
-                lastHeartbeatText = nowStr(),
-                lastAckSummary =
-                  if (ok) "BLE ACK (${encoded.estimatedBytes}B)"
-                  else "BLE ${status.name} — hãy mở app fēnix HUD trên đồng hồ",
-              )
-            }
-            appendLog(
-              direction = "TX ->",
-              summary = if (ok) summary else "$summary [${status.name}]",
-              byteSize = encoded.estimatedBytes,
-              speedKmh = telemetry.speedKmh,
-              segmentCount = encoded.segmentCount,
-              success = ok,
-            )
-          }
-        } catch (t: Throwable) {
-          appendLog(
-            direction = "ERR",
-            summary = "BLE send error: ${t.message}",
-            byteSize = encoded.estimatedBytes,
-            speedKmh = telemetry.speedKmh,
-            segmentCount = encoded.segmentCount,
-            success = false,
-          )
-        }
+      val now = System.currentTimeMillis()
+      // Reset stale TX lock if Garmin Connect Mobile drops an ACK for > 2.5s
+      if (isTxInFlight.get() && (now - txStartedAtMs) < 2500L) {
+        pendingTx = telemetry to settings
+        return
       }
+      dispatchBleTelemetry(iq, targetDevice, telemetry, settings)
       return
     }
 
     // Studio Preview / local virtual transport loop
+    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings, includeRoads = true)
+    val speedDisp = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
+    val summary =
+      "${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
     _watchStatus.update {
       it.copy(
         packetsSent = it.packetsSent + 1,
@@ -466,6 +448,87 @@ class ConnectIqBridge(private val appContext: Context) {
       segmentCount = encoded.segmentCount,
       success = true,
     )
+  }
+
+  private fun dispatchBleTelemetry(
+    iq: ConnectIQ,
+    targetDevice: IQDevice,
+    telemetry: NavTelemetry,
+    settings: HudSettings,
+  ) {
+    val now = System.currentTimeMillis()
+    val roadsHash = telemetry.vectorRoads.hashCode()
+    val semanticKey =
+      "${telemetry.maneuver.code}|${telemetry.distanceToTurnMeters}|${telemetry.streetName}|${telemetry.speedKmh}|${settings.hudStyle.id}|${settings.colorTheme.id}|${settings.textPreset.id}|${settings.showVectorMap}|${settings.showSpeed}|$roadsHash"
+
+    // Skip identical packets within 4s to save BLE radio battery
+    if (semanticKey == lastSentSemanticKey && (now - lastSentAtMs) < 4000L) {
+      return
+    }
+
+    val includeRoads =
+      (roadsHash != lastSentRoadsHash) ||
+        (packetsSinceRoadSync >= 6) ||
+        (telemetry.vectorRoads.isNotEmpty() && lastSentRoadsHash == 0)
+
+    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings, includeRoads = includeRoads)
+    val speedDisp = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
+    val summary =
+      "${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
+
+    isTxInFlight.set(true)
+    txStartedAtMs = now
+
+    ioScope.launch {
+      try {
+        iq.sendMessage(targetDevice, activeApp, encoded.payload) { _, _, status ->
+          val ok = status == ConnectIQ.IQMessageStatus.SUCCESS
+          if (ok) {
+            lastSentSemanticKey = semanticKey
+            lastSentAtMs = System.currentTimeMillis()
+            if (includeRoads) {
+              lastSentRoadsHash = roadsHash
+              packetsSinceRoadSync = 0
+            } else {
+              packetsSinceRoadSync++
+            }
+          }
+          _watchStatus.update {
+            it.copy(
+              packetsSent = it.packetsSent + 1,
+              lastHeartbeatText = nowStr(),
+              lastAckSummary =
+                if (ok) "BLE ACK (${encoded.estimatedBytes}B)"
+                else "BLE ${status.name} — hãy mở app fēnix HUD trên đồng hồ",
+            )
+          }
+          appendLog(
+            direction = "TX ->",
+            summary = if (ok) summary else "$summary [${status.name}]",
+            byteSize = encoded.estimatedBytes,
+            speedKmh = telemetry.speedKmh,
+            segmentCount = encoded.segmentCount,
+            success = ok,
+          )
+          isTxInFlight.set(false)
+          val nextPending = pendingTx
+          if (nextPending != null) {
+            pendingTx = null
+            dispatchBleTelemetry(iq, targetDevice, nextPending.first, nextPending.second)
+          }
+        }
+      } catch (t: Throwable) {
+        isTxInFlight.set(false)
+        appendLog(
+          direction = "ERR",
+          summary = "BLE send error: ${t.message}",
+          byteSize = encoded.estimatedBytes,
+          speedKmh = telemetry.speedKmh,
+          segmentCount = encoded.segmentCount,
+          success = false,
+        )
+      }
+    }
   }
 
   fun sendPing() {
@@ -558,6 +621,10 @@ class ConnectIqBridge(private val appContext: Context) {
     }
     isInitializing.set(false)
     isDiscovering.set(false)
+    isTxInFlight.set(false)
+    pendingTx = null
+    lastSentRoadsHash = 0
+    lastSentSemanticKey = ""
     isSdkReady = false
     isDeviceConnected = false
     registeredDeviceId = -1L

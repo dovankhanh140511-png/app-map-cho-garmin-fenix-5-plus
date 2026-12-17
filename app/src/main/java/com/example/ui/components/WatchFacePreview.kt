@@ -224,17 +224,20 @@ fun FenixWatchPreview(
       label = "nav_beam_pulse",
     )
 
-  // Subtle chevron sway reflecting bearing changes like Google Maps camera follow
-  val chevronLean by
+  // Smoothly animated circular heading & yaw lean reflecting real movement direction
+  var continuousBearing by remember { mutableStateOf(telemetry.bearingDeg) }
+  LaunchedEffect(telemetry.bearingDeg) {
+    var diff = (telemetry.bearingDeg - continuousBearing) % 360f
+    if (diff > 180f) diff -= 360f
+    if (diff < -180f) diff += 360f
+    continuousBearing += diff
+  }
+
+  val animatedBearing by
     animateFloatAsState(
-      targetValue =
-        when (telemetry.maneuver) {
-          ManeuverType.RIGHT, ManeuverType.SLIGHT_RIGHT -> 5f
-          ManeuverType.LEFT, ManeuverType.SLIGHT_LEFT -> -5f
-          else -> 0f
-        },
-      animationSpec = spring(dampingRatio = 0.7f, stiffness = 240f),
-      label = "chevron_lean",
+      targetValue = continuousBearing,
+      animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing),
+      label = "heading_bearing",
     )
 
   Box(
@@ -326,7 +329,7 @@ fun FenixWatchPreview(
         val t = roadTransition.value
 
         rotate(degrees = animatedHudRotation, pivot = center) {
-          // 1. Vector Road Map Layer (smooth 60fps interpolated segments)
+          // 1. Vector Road Map Layer (smooth 60fps interpolated segments + compass ring)
           val drawMap = settings.showVectorMap && settings.hudStyle != HudStyle.MINIMAL_HUD
           if (drawMap) {
             drawCircle(
@@ -374,41 +377,57 @@ fun FenixWatchPreview(
               )
             }
 
-            // Google-Maps-style pulsing headlight cone + glowing position ring + chevron at (120, 165)
+            // Straight-ahead watch direction beam + position ring + chevron at (120, 165)
             val carPivot = Offset(wx(120f), wy(165f))
-            rotate(degrees = chevronLean, pivot = carPivot) {
-              val beamPath =
-                Path().apply {
-                  moveTo(wx(120f), wy(162f))
-                  lineTo(wx(120f - 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
-                  lineTo(wx(120f + 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
-                  close()
-                }
-              drawPath(
-                path = beamPath,
-                brush =
-                  Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, palette.primaryRoad.copy(alpha = 0.28f)),
-                    startY = wy(120f),
-                    endY = wy(166f),
-                  ),
-              )
-              drawCircle(
-                color = palette.arrowColor.copy(alpha = 0.24f),
-                radius = 15f * scaleFactor * navBeamPulse,
-                center = carPivot,
-              )
-              val carPath =
-                Path().apply {
-                  moveTo(wx(120f), wy(152f))
-                  lineTo(wx(130f), wy(174f))
-                  lineTo(wx(120f), wy(168.5f))
-                  lineTo(wx(110f), wy(174f))
-                  close()
-                }
-              drawPath(path = carPath, color = palette.arrowColor)
-            }
+            val beamPath =
+              Path().apply {
+                moveTo(wx(120f), wy(162f))
+                lineTo(wx(120f - 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                lineTo(wx(120f + 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                close()
+              }
+            drawPath(
+              path = beamPath,
+              brush =
+                Brush.verticalGradient(
+                  colors = listOf(Color.Transparent, palette.primaryRoad.copy(alpha = 0.28f)),
+                  startY = wy(120f),
+                  endY = wy(166f),
+                ),
+            )
+            drawCircle(
+              color = palette.arrowColor.copy(alpha = 0.24f),
+              radius = 15f * scaleFactor * navBeamPulse,
+              center = carPivot,
+            )
+            val carPath =
+              Path().apply {
+                moveTo(wx(120f), wy(152f))
+                lineTo(wx(130f), wy(174f))
+                lineTo(wx(120f), wy(168.5f))
+                lineTo(wx(110f), wy(174f))
+                close()
+              }
+            drawPath(path = carPath, color = palette.arrowColor)
           }
+
+          // Orbiting North ("N") indicator reflecting live heading
+          val northAngleRad = Math.toRadians(-animatedBearing.toDouble())
+          val nx240 = 120f + 106f * sin(northAngleRad).toFloat()
+          val ny240 = 120f - 106f * cos(northAngleRad).toFloat()
+          drawCircle(
+            color = Color(0xFFEF4444),
+            radius = 8.5f * scaleFactor,
+            center = Offset(wx(nx240), wy(ny240)),
+          )
+          drawWatchText(
+            text = "N",
+            x = wx(nx240),
+            y = wy(ny240 + 3.2f),
+            textSizePx = 9.5f * scaleFactor,
+            color = Color.White,
+            bold = true,
+          )
 
           // 2. Top HUD header scrim for readability over vector roads
           if (drawMap) {

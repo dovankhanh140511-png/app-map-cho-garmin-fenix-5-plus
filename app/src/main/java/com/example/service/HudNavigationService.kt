@@ -25,6 +25,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class HudNavigationService : Service() {
@@ -33,6 +34,7 @@ class HudNavigationService : Service() {
     private const val NOTIF_ID = 5001
     private const val STATIONARY_SPEED_THRESHOLD_KMH = 3
     private const val STATIONARY_INTERVAL_MS = 5000L
+    private const val MIN_DISPLACEMENT_BEARING_METERS = 2.5f
 
     fun start(context: Context) {
       val intent = Intent(context, HudNavigationService::class.java)
@@ -50,9 +52,15 @@ class HudNavigationService : Service() {
 
   private var fusedClient: FusedLocationProviderClient? = null
   private var locationManager: LocationManager? = null
+
+  private var lastValidBearingLocation: Location? = null
   private var lastBearingDeg: Float = 0f
+  private var lastDispatchedBearingDeg: Float = 0f
+  private var hasInitialBearing: Boolean = false
   private var lastDispatchMs: Long = 0L
   private var lastDispatchedManeuverCode: Int = -1
+  private var isHighPowerGps: Boolean = true
+  private var consecutiveStationaryFixes: Int = 0
 
   private val fusedCallback =
     object : LocationCallback() {
@@ -74,7 +82,9 @@ class HudNavigationService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     startForeground(NOTIF_ID, buildForegroundNotification())
     NavStateBus.setLiveTrackingActive(true)
-    startLocationUpdates()
+    isHighPowerGps = true
+    consecutiveStationaryFixes = 0
+    startLocationUpdates(highAccuracy = true)
     return START_STICKY
   }
 
@@ -93,7 +103,7 @@ class HudNavigationService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
-  private fun startLocationUpdates() {
+  private fun startLocationUpdates(highAccuracy: Boolean) {
     val hasFine =
       ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
@@ -103,12 +113,20 @@ class HudNavigationService : Service() {
     if (!hasFine && !hasCoarse) return
 
     try {
-      val client = LocationServices.getFusedLocationProviderClient(this)
-      fusedClient = client
+      val client = fusedClient ?: LocationServices.getFusedLocationProviderClient(this).also { fusedClient = it }
+      client.removeLocationUpdates(fusedCallback)
       val request =
-        LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
-          .setMinUpdateIntervalMillis(900L)
-          .build()
+        if (highAccuracy) {
+          LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+            .setMinUpdateIntervalMillis(800L)
+            .setMinUpdateDistanceMeters(1.5f)
+            .build()
+        } else {
+          LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 5000L)
+            .setMinUpdateIntervalMillis(3500L)
+            .setMinUpdateDistanceMeters(4f)
+            .build()
+        }
       client.requestLocationUpdates(request, fusedCallback, Looper.getMainLooper())
     } catch (_: Throwable) {
       // Fallback to Android LocationManager on devices without Play Services
@@ -117,8 +135,8 @@ class HudNavigationService : Service() {
         locationManager = lm
         lm.requestLocationUpdates(
           LocationManager.GPS_PROVIDER,
-          1000L,
-          1f,
+          if (highAccuracy) 1000L else 5000L,
+          if (highAccuracy) 1.5f else 4f,
           legacyListener,
           Looper.getMainLooper(),
         )
@@ -131,17 +149,59 @@ class HudNavigationService : Service() {
     val speedKmh =
       if (location.hasSpeed()) (location.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
 
-    // Freeze bearing when speed <= 3 km/h to prevent map spinning at red lights
-    if (speedKmh > STATIONARY_SPEED_THRESHOLD_KMH && location.hasBearing()) {
-      lastBearingDeg = location.bearing
+    // Adaptive GPS power profile: save battery when parked/waiting at red lights
+    if (speedKmh <= STATIONARY_SPEED_THRESHOLD_KMH) {
+      consecutiveStationaryFixes++
+      if (isHighPowerGps && consecutiveStationaryFixes >= 4) {
+        isHighPowerGps = false
+        startLocationUpdates(highAccuracy = false)
+      }
+    } else {
+      consecutiveStationaryFixes = 0
+      if (!isHighPowerGps) {
+        isHighPowerGps = true
+        startLocationUpdates(highAccuracy = true)
+      }
+    }
+
+    // Compute displacement bearing whenever the rider moved >= 2.5m (works even when hasBearing() is false)
+    var displacementBearing: Float? = null
+    val prevAnchor = lastValidBearingLocation
+    if (prevAnchor == null) {
+      lastValidBearingLocation = location
+    } else if (prevAnchor.distanceTo(location) >= MIN_DISPLACEMENT_BEARING_METERS) {
+      displacementBearing = (prevAnchor.bearingTo(location) + 360f) % 360f
+      lastValidBearingLocation = location
+    }
+
+    val rawTargetBearing: Float? =
+      when {
+        speedKmh > STATIONARY_SPEED_THRESHOLD_KMH && location.hasBearing() -> location.bearing
+        displacementBearing != null -> displacementBearing
+        else -> null
+      }
+
+    if (rawTargetBearing != null) {
+      val normalized = ((rawTargetBearing % 360f) + 360f) % 360f
+      lastBearingDeg =
+        if (!hasInitialBearing) {
+          hasInitialBearing = true
+          normalized
+        } else {
+          blendBearing(lastBearingDeg, normalized, 0.60f)
+        }
     }
 
     val now = System.currentTimeMillis()
     val settings = NavStateBus.settings.value
     val activeManeuverCode = NavStateBus.telemetry.value.maneuver.code
     val maneuverChanged = activeManeuverCode != lastDispatchedManeuverCode
+    val sharpHeadingChange =
+      speedKmh > STATIONARY_SPEED_THRESHOLD_KMH &&
+        absAngleDiff(lastBearingDeg, lastDispatchedBearingDeg) >= 15f &&
+        (now - lastDispatchMs >= 450L)
 
-    // Adaptive Rate: configured interval (1-3s) while moving or maneuver changed, 5s when stationary
+    // Adaptive Rate: configured interval (1-3s) while moving or maneuver/turn changed, 5s when stationary
     val requiredIntervalMs =
       if (speedKmh > STATIONARY_SPEED_THRESHOLD_KMH || maneuverChanged) {
         settings.updateIntervalSeconds.coerceIn(1, 3) * 1000L
@@ -149,9 +209,10 @@ class HudNavigationService : Service() {
         STATIONARY_INTERVAL_MS
       }
 
-    if (now - lastDispatchMs >= requiredIntervalMs) {
+    if (now - lastDispatchMs >= requiredIntervalMs || sharpHeadingChange) {
       lastDispatchMs = now
       lastDispatchedManeuverCode = activeManeuverCode
+      lastDispatchedBearingDeg = lastBearingDeg
       NavStateBus.updateGpsAndRoads(
         lat = location.latitude,
         lon = location.longitude,
@@ -159,6 +220,20 @@ class HudNavigationService : Service() {
         bearingDeg = lastBearingDeg,
       )
     }
+  }
+
+  private fun blendBearing(currentDeg: Float, targetDeg: Float, alpha: Float): Float {
+    var diff = (targetDeg - currentDeg) % 360f
+    if (diff > 180f) diff -= 360f
+    if (diff < -180f) diff += 360f
+    return ((currentDeg + diff * alpha) % 360f + 360f) % 360f
+  }
+
+  private fun absAngleDiff(a: Float, b: Float): Float {
+    var diff = (a - b) % 360f
+    if (diff > 180f) diff -= 360f
+    if (diff < -180f) diff += 360f
+    return abs(diff)
   }
 
   private fun createNotificationChannel() {

@@ -48,7 +48,15 @@ object NavStateBus {
   private val _isLiveTrackingActive = MutableStateFlow(false)
   val isLiveTrackingActive: StateFlow<Boolean> = _isLiveTrackingActive.asStateFlow()
 
+  @Volatile private var lastTrackedBearing: Float? = null
   @Volatile var pendingContinueIntent: PendingIntent? = null
+
+  private fun signedAngleDelta(fromDeg: Float, toDeg: Float): Float {
+    var diff = (toDeg - fromDeg) % 360f
+    if (diff > 180f) diff -= 360f
+    if (diff < -180f) diff += 360f
+    return diff
+  }
 
   fun ensureInitialized(context: Context) {
     if (initialized) return
@@ -98,6 +106,7 @@ object NavStateBus {
         isSimulated = false,
         activeScenario = null,
         hasNextLegPrompt = continueIntent != null,
+        vectorRoads = if (cur.isSimulated) emptyList() else cur.vectorRoads,
         timestampMs = System.currentTimeMillis(),
       )
     }
@@ -111,18 +120,30 @@ object NavStateBus {
     bearingDeg: Float,
   ) {
     scope.launch(Dispatchers.Default) {
-      val radius = _settings.value.mapZoomRadiusMeters
-      val roadsResult = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = radius + 120)
-      val projected =
-        roadsResult.getOrNull()?.let { roads ->
+      val currentSettings = _settings.value
+      val mapEnabled = currentSettings.showVectorMap && currentSettings.hudStyle != HudStyle.MINIMAL_HUD
+      val radius = currentSettings.mapZoomRadiusMeters
+
+      // 1. Immediately project cached roads in < 1ms and push GPS/speed/heading to watch with ZERO network lag
+      val cachedRoads = if (mapEnabled) overpassEngine.getCachedRoadsSnapshot() else emptyList()
+      val immediateProjected =
+        if (mapEnabled && cachedRoads.isNotEmpty()) {
           VectorMapProjector.projectRoadsHeadingUp(
-            roads = roads,
+            roads = cachedRoads,
             centerLat = lat,
             centerLon = lon,
             bearingDeg = bearingDeg,
             radiusMeters = radius,
           )
-        } ?: _telemetry.value.vectorRoads
+        } else {
+          if (mapEnabled) _telemetry.value.vectorRoads else emptyList()
+        }
+
+      val prevBearing = lastTrackedBearing
+      val yaw =
+        if (prevBearing != null) (signedAngleDelta(prevBearing, bearingDeg) * 1.4f).coerceIn(-45f, 45f)
+        else 0f
+      lastTrackedBearing = bearingDeg
 
       _telemetry.update { cur ->
         cur.copy(
@@ -130,11 +151,34 @@ object NavStateBus {
           longitude = lon,
           speedKmh = speedKmh,
           bearingDeg = bearingDeg,
-          vectorRoads = projected,
+          headingDeltaDeg = yaw,
+          isSimulated = false,
+          activeScenario = null,
+          vectorRoads = immediateProjected,
           timestampMs = System.currentTimeMillis(),
         )
       }
       pushToWatch()
+
+      // 2. Refresh Overpass roads asynchronously in background if enabled & cache stale (never blocks BLE!)
+      if (mapEnabled && overpassEngine.needsRefresh(lat, lon)) {
+        val fetched = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = radius + 220).getOrNull()
+        if (fetched != null && fetched.isNotEmpty()) {
+          val latest = _telemetry.value
+          val freshProjected =
+            VectorMapProjector.projectRoadsHeadingUp(
+              roads = fetched,
+              centerLat = latest.latitude,
+              centerLon = latest.longitude,
+              bearingDeg = latest.bearingDeg,
+              radiusMeters = _settings.value.mapZoomRadiusMeters,
+            )
+          _telemetry.update { cur ->
+            cur.copy(vectorRoads = freshProjected, timestampMs = System.currentTimeMillis())
+          }
+          pushToWatch()
+        }
+      }
     }
   }
 
@@ -264,6 +308,12 @@ object NavStateBus {
       if (distanceMeters >= 1000) String.format("%.1f km", distanceMeters / 1000.0)
       else "$distanceMeters m"
 
+    val simDelta =
+      when (scenario) {
+        SimScenario.ROUNDABOUT -> 16f
+        SimScenario.URBAN_RIGHT -> if (bearingDeg > 1f) 18f else 0f
+        else -> 0f
+      }
     _telemetry.update {
       it.copy(
         maneuver = maneuver,
@@ -288,6 +338,7 @@ object NavStateBus {
           },
         speedKmh = speedKmh,
         bearingDeg = bearingDeg,
+        headingDeltaDeg = simDelta,
         isSimulated = true,
         activeScenario = scenario,
         vectorRoads = projected,
