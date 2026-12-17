@@ -90,7 +90,7 @@ object VectorMapProjector {
       if (simplified.size < 2) continue
 
       val isPrimaryRoad =
-        road.highwayType in setOf("primary", "secondary", "trunk", "tertiary", "route")
+        road.highwayType == "route" || road.highwayType in setOf("primary", "trunk")
 
       for (i in 0 until simplified.lastIndex) {
         val (e1, n1) = simplified[i]
@@ -116,7 +116,7 @@ object VectorMapProjector {
             val midY = (cy1 + cy2) * 0.5f
             // Prioritize primary routes and segments closest to the vehicle
             val distToVehicle = hypot(midX - VEHICLE_X, midY - VEHICLE_Y)
-            val priorityScore = if (isPrimaryRoad) distToVehicle * 0.65f else distToVehicle
+            val priorityScore = if (isPrimaryRoad) distToVehicle * 0.5f else distToVehicle + 150f
             candidates.add(
               priorityScore to
                 VectorSegment(
