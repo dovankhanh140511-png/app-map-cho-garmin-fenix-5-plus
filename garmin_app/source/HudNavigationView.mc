@@ -461,8 +461,8 @@ class HudNavigationView extends WatchUi.View {
         while (forwardHeading >= 360.0) { forwardHeading -= 360.0; }
 
         // Relative rotation from phone GPS-projected map to watch's real straight direction
-        var cosR as Float = 1.0;
-        var sinR as Float = 0.0;
+        var cosR = 1.0;
+        var sinR = 0.0;
         if (mHasWatchCompass) {
             var relDeg = forwardHeading - mHeading.toFloat();
             while (relDeg > 180.0) { relDeg -= 360.0; }
