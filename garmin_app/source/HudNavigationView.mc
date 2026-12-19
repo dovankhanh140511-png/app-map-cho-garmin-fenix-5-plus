@@ -538,7 +538,7 @@ class HudNavigationView extends WatchUi.View {
                 dc.setColor(roadColor, Graphics.COLOR_TRANSPARENT);
                 dc.drawLine(20, 68, 220, 68);
             } else {
-                var scrimH = (mHudStyle == 1) ? 74 : 94;
+                var scrimH = (mHudStyle == 1) ? 68 : 76;
                 dc.setColor(bgColor, bgColor);
                 dc.fillRectangle(0, 0, 240, scrimH);
             }
@@ -579,11 +579,11 @@ class HudNavigationView extends WatchUi.View {
             dc.drawText(120, 148, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else if (mHudStyle == 1) {
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 76, 34, (17 * popMul) / 10);
+            drawManeuverArrow(dc, mManeuver, 76, 32, (16 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(146, 20, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(146, 18, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(120, 49, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(120, 47, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else if (isRot90) {
             // Optimized Handlebar 90: compact top HUD so center forward map lane stays wide open
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
@@ -594,11 +594,11 @@ class HudNavigationView extends WatchUi.View {
             dc.drawText(120, 46, Graphics.FONT_XTINY, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         } else {
             dc.setColor(arrowColor, Graphics.COLOR_TRANSPARENT);
-            drawManeuverArrow(dc, mManeuver, 74, 42, (21 * popMul) / 10);
+            drawManeuverArrow(dc, mManeuver, 76, 34, (17 * popMul) / 10);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(148, 26, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(146, 18, distFont, mDistText, Graphics.TEXT_JUSTIFY_CENTER);
             dc.setColor(mutedColor, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(120, 66, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
+            dc.drawText(120, 52, streetFont, mStreet, Graphics.TEXT_JUSTIFY_CENTER);
         }
 
         // 5. Bottom Speed Pill + Live Watch Compass Heading Pill

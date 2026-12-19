@@ -429,17 +429,22 @@ fun FenixWatchPreview(
             bold = true,
           )
 
-          // 2. Top HUD header scrim for readability over vector roads
+          // 2. Top HUD header scrim for readability over vector roads (leaves turn zone y=76..165 unobstructed)
           if (drawMap) {
             val headerHeight =
               when (settings.hudStyle) {
-                HudStyle.MAP_FOCUS -> 74f
-                else -> 96f
+                HudStyle.MAP_FOCUS -> 68f
+                else -> 76f
               }
             drawRect(
-              color = palette.bg.copy(alpha = 0.82f),
+              brush =
+                Brush.verticalGradient(
+                  colors = listOf(palette.bg.copy(alpha = 0.90f), palette.bg.copy(alpha = 0.72f), Color.Transparent),
+                  startY = wy(0f),
+                  endY = wy(headerHeight + 6f),
+                ),
               topLeft = Offset(wx(0f), wy(0f)),
-              size = Size(240f * scaleFactor, headerHeight * scaleFactor),
+              size = Size(240f * scaleFactor, (headerHeight + 6f) * scaleFactor),
             )
           }
 
@@ -463,28 +468,28 @@ fun FenixWatchPreview(
 
           when (settings.hudStyle) {
             HudStyle.MAP_FOCUS -> {
-              scale(arrowPop.value, pivot = Offset(wx(78f), wy(42f))) {
+              scale(arrowPop.value, pivot = Offset(wx(78f), wy(36f))) {
                 drawManeuverArrow(
                   maneuver = telemetry.maneuver,
                   cx = wx(78f),
-                  cy = wy(42f),
-                  arrowSize = 20f * scaleFactor,
+                  cy = wy(36f),
+                  arrowSize = 18f * scaleFactor,
                   color = palette.arrowColor,
                 )
               }
               drawWatchText(
                 text = distStr,
                 x = wx(144f),
-                y = wy(48f),
-                textSizePx = (distPx * 0.9f) * scaleFactor,
+                y = wy(43f),
+                textSizePx = (distPx * 0.88f) * scaleFactor,
                 color = palette.textPrimary,
                 bold = true,
               )
               drawWatchText(
                 text = streetStr,
                 x = wx(120f),
-                y = wy(68f),
-                textSizePx = (streetPx * 0.9f) * scaleFactor,
+                y = wy(63f),
+                textSizePx = (streetPx * 0.88f) * scaleFactor,
                 color = palette.textMuted,
                 bold = false,
               )
@@ -520,28 +525,28 @@ fun FenixWatchPreview(
 
             HudStyle.MAP_AND_HUD,
             HudStyle.HANDLEBAR_90 -> {
-              scale(arrowPop.value, pivot = Offset(wx(76f), wy(48f))) {
+              scale(arrowPop.value, pivot = Offset(wx(78f), wy(38f))) {
                 drawManeuverArrow(
                   maneuver = telemetry.maneuver,
-                  cx = wx(76f),
-                  cy = wy(48f),
-                  arrowSize = 25f * scaleFactor,
+                  cx = wx(78f),
+                  cy = wy(38f),
+                  arrowSize = 20f * scaleFactor,
                   color = palette.arrowColor,
                 )
               }
               drawWatchText(
                 text = distStr,
                 x = wx(146f),
-                y = wy(55f),
-                textSizePx = distPx * scaleFactor,
+                y = wy(45f),
+                textSizePx = (distPx * 0.94f) * scaleFactor,
                 color = palette.textPrimary,
                 bold = true,
               )
               drawWatchText(
                 text = streetStr,
                 x = wx(120f),
-                y = wy(86f),
-                textSizePx = streetPx * scaleFactor,
+                y = wy(68f),
+                textSizePx = (streetPx * 0.94f) * scaleFactor,
                 color = palette.textMuted,
                 bold = false,
               )

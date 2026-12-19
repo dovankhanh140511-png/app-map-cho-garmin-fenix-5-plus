@@ -19,11 +19,14 @@ import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+import com.example.domain.util.VietnameseTextUtils
+
 data class GeoPoint(val lat: Double, val lon: Double)
 
 data class RoadPolyline(
   val points: List<GeoPoint>,
   val highwayType: String = "residential",
+  val name: String = "",
 )
 
 object VectorMapProjector {
@@ -54,7 +57,7 @@ object VectorMapProjector {
    * 1) Local East-North meter conversion
    * 2) Ramer-Douglas-Peucker simplification (5m tolerance)
    * 3) Heading-Up rotation around vehicle (120, 165)
-   * 4) Cohen-Sutherland clipping & circular radius filtering
+   * 4) Cohen-Sutherland clipping & forward-only primary route highlighting
    * 5) Nearest 18-segment cap for <400-byte BLE transfer
    */
   fun projectRoadsHeadingUp(
@@ -64,9 +67,11 @@ object VectorMapProjector {
     bearingDeg: Float,
     radiusMeters: Int,
     maxSegments: Int = 18,
+    maneuver: ManeuverType = ManeuverType.STRAIGHT,
+    distanceToTurnMeters: Int = 120,
+    targetStreetName: String = "",
+    includeFallbackGuidance: Boolean = false,
   ): List<VectorSegment> {
-    if (roads.isEmpty()) return emptyList()
-
     val safeRadius = radiusMeters.coerceIn(100, 300).toFloat()
     // 145px ahead of vehicle (165 -> 20) represents safeRadius meters
     val pxPerMeter = 145f / safeRadius
@@ -75,7 +80,16 @@ object VectorMapProjector {
     val sinH = sin(headingRad)
     val cosLat = cos(Math.toRadians(centerLat))
 
-    val candidates = mutableListOf<Pair<Float, VectorSegment>>()
+    val hasExplicitRoute = roads.any { it.highwayType == "route" }
+    val normalizedTargetStreet = normalizeStreetToken(targetStreetName)
+
+    val primaryCandidates = mutableListOf<Pair<Float, VectorSegment>>()
+    val secondaryCandidates = mutableListOf<Pair<Float, VectorSegment>>()
+    var matchedOsmTurnLeg = false
+    var matchedOsmApproachLeg = false
+
+    val turnDistPx = (distanceToTurnMeters.coerceAtLeast(10) * pxPerMeter).coerceIn(16f, 145f)
+    val turnY = (VEHICLE_Y - turnDistPx).coerceIn(22f, VEHICLE_Y - 12f)
 
     for (road in roads) {
       if (road.points.size < 2) continue
@@ -89,8 +103,14 @@ object VectorMapProjector {
       val simplified = ramerDouglasPeucker(localMeters, RDP_EPSILON_METERS)
       if (simplified.size < 2) continue
 
-      val isPrimaryRoad =
-        road.highwayType == "route" || road.highwayType in setOf("primary", "trunk")
+      val isExplicitRoute = road.highwayType == "route"
+      val roadNameToken = normalizeStreetToken(road.name)
+      val matchesTargetStreet =
+        !isExplicitRoute &&
+          normalizedTargetStreet.length >= 3 &&
+          roadNameToken.length >= 3 &&
+          (roadNameToken.contains(normalizedTargetStreet) ||
+            normalizedTargetStreet.contains(roadNameToken))
 
       for (i in 0 until simplified.lastIndex) {
         val (e1, n1) = simplified[i]
@@ -111,20 +131,90 @@ object VectorMapProjector {
         if (clipped != null) {
           val (cx1, cy1, cx2, cy2) = clipped
           val segLen = hypot(cx2 - cx1, cy2 - cy1)
-          if (segLen >= 3f) {
+          if (segLen < 3f) continue
+
+          if (isExplicitRoute) {
+            // Color ONLY the portion ahead of the vehicle (y <= VEHICLE_Y); keep behind grey
+            splitAtVehicleY(cx1, cy1, cx2, cy2).forEach { (fx1, fy1, fx2, fy2, isAhead) ->
+              val subLen = hypot(fx2 - fx1, fy2 - fy1)
+              if (subLen >= 3f) {
+                val midX = (fx1 + fx2) * 0.5f
+                val midY = (fy1 + fy2) * 0.5f
+                val distToVehicle = hypot(midX - VEHICLE_X, midY - VEHICLE_Y)
+                val seg =
+                  VectorSegment(
+                    x1 = fx1.toInt().coerceIn(0, 240),
+                    y1 = fy1.toInt().coerceIn(0, 240),
+                    x2 = fx2.toInt().coerceIn(0, 240),
+                    y2 = fy2.toInt().coerceIn(0, 240),
+                    isPrimary = isAhead,
+                  )
+                if (isAhead) primaryCandidates.add(distToVehicle to seg)
+                else secondaryCandidates.add((distToVehicle + 60f) to seg)
+              }
+            }
+          } else {
             val midX = (cx1 + cx2) * 0.5f
             val midY = (cy1 + cy2) * 0.5f
-            // Prioritize primary routes and segments closest to the vehicle
             val distToVehicle = hypot(midX - VEHICLE_X, midY - VEHICLE_Y)
-            val priorityScore = if (isPrimaryRoad) distToVehicle * 0.5f else distToVehicle + 150f
-            candidates.add(
-              priorityScore to
+
+            // Check if this OSM segment is either our forward approach road OR our matched turn road
+            val distToPivot = pointToSegmentDistance(VEHICLE_X, VEHICLE_Y, cx1, cy1, cx2, cy2)
+            val dx = abs(cx2 - cx1)
+            val dy = abs(cy2 - cy1)
+            val isAlignedForward = dy >= dx * 1.1f && distToPivot <= 20f && (cy1 < VEHICLE_Y || cy2 < VEHICLE_Y)
+            val isMatchedTurn =
+              matchesTargetStreet &&
+                (cy1 <= VEHICLE_Y + 6f || cy2 <= VEHICLE_Y + 6f) &&
+                matchesTurnDirection(cx1, cy1, cx2, cy2, turnY, maneuver)
+
+            if (!hasExplicitRoute && includeFallbackGuidance && isAlignedForward) {
+              // Highlight ONLY from vehicle forward up to turnY (leave continuation past turn grey)
+              val maxAheadStopY =
+                if (maneuver == ManeuverType.STRAIGHT || maneuver == ManeuverType.DESTINATION) 6f
+                else turnY
+              val forwardParts = splitAtHorizontalBounds(cx1, cy1, cx2, cy2, maxAheadStopY, VEHICLE_Y)
+              if (forwardParts.isNotEmpty()) {
+                matchedOsmApproachLeg = true
+                for ((px1, py1, px2, py2, inActiveSpan) in forwardParts) {
+                  if (hypot(px2 - px1, py2 - py1) < 3f) continue
+                  val seg =
+                    VectorSegment(
+                      x1 = px1.toInt().coerceIn(0, 240),
+                      y1 = py1.toInt().coerceIn(0, 240),
+                      x2 = px2.toInt().coerceIn(0, 240),
+                      y2 = py2.toInt().coerceIn(0, 240),
+                      isPrimary = inActiveSpan,
+                    )
+                  if (inActiveSpan) primaryCandidates.add(distToPivot to seg)
+                  else secondaryCandidates.add((distToVehicle + 40f) to seg)
+                }
+                continue
+              }
+            } else if (!hasExplicitRoute && includeFallbackGuidance && isMatchedTurn) {
+              matchedOsmTurnLeg = true
+              primaryCandidates.add(
+                (distToVehicle * 0.5f) to
+                  VectorSegment(
+                    x1 = cx1.toInt().coerceIn(0, 240),
+                    y1 = cy1.toInt().coerceIn(0, 240),
+                    x2 = cx2.toInt().coerceIn(0, 240),
+                    y2 = cy2.toInt().coerceIn(0, 240),
+                    isPrimary = true,
+                  )
+              )
+              continue
+            }
+
+            // Default: all surrounding Overpass streets stay secondary background grey
+            secondaryCandidates.add(
+              distToVehicle to
                 VectorSegment(
                   x1 = cx1.toInt().coerceIn(0, 240),
                   y1 = cy1.toInt().coerceIn(0, 240),
                   x2 = cx2.toInt().coerceIn(0, 240),
                   y2 = cy2.toInt().coerceIn(0, 240),
-                  isPrimary = isPrimaryRoad,
+                  isPrimary = false,
                 )
             )
           }
@@ -132,10 +222,206 @@ object VectorMapProjector {
       }
     }
 
-    return candidates
-      .sortedBy { it.first }
-      .take(maxSegments)
-      .map { it.second }
+    // During live Google Maps navigation, guarantee an unmistakable primary route arrow/path ahead
+    // if Overpass hasn't loaded yet or OSM road names/angles don't clearly resolve the turn leg.
+    if (!hasExplicitRoute && includeFallbackGuidance) {
+      val guidanceSegments =
+        buildFallbackGuidanceRoute(
+          maneuver = maneuver,
+          distanceToTurnMeters = distanceToTurnMeters,
+          pxPerMeter = pxPerMeter,
+          includeApproach = !matchedOsmApproachLeg,
+          includeTurnLeg = !matchedOsmTurnLeg,
+        )
+      guidanceSegments.forEachIndexed { idx, seg ->
+        primaryCandidates.add((idx.toFloat()) to seg)
+      }
+    }
+
+    val primaryOut =
+      primaryCandidates
+        .sortedBy { it.first }
+        .take(maxSegments)
+        .map { it.second }
+    val remainingBudget = (maxSegments - primaryOut.size).coerceAtLeast(0)
+    val secondaryOut =
+      if (remainingBudget > 0) {
+        secondaryCandidates
+          .sortedBy { it.first }
+          .take(remainingBudget)
+          .map { it.second }
+      } else {
+        emptyList()
+      }
+
+    return secondaryOut + primaryOut
+  }
+
+  private data class SplitPiece(
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+    val isActive: Boolean,
+  )
+
+  private fun splitAtVehicleY(x1: Float, y1: Float, x2: Float, y2: Float): List<SplitPiece> {
+    val yBound = VEHICLE_Y
+    val a1 = y1 <= yBound
+    val a2 = y2 <= yBound
+    if (a1 && a2) return listOf(SplitPiece(x1, y1, x2, y2, true))
+    if (!a1 && !a2) return listOf(SplitPiece(x1, y1, x2, y2, false))
+    val dy = y2 - y1
+    if (abs(dy) < 0.001f) return listOf(SplitPiece(x1, y1, x2, y2, a1))
+    val t = ((yBound - y1) / dy).coerceIn(0f, 1f)
+    val ix = x1 + (x2 - x1) * t
+    return listOf(
+      SplitPiece(x1, y1, ix, yBound, a1),
+      SplitPiece(ix, yBound, x2, y2, a2),
+    )
+  }
+
+  private fun splitAtHorizontalBounds(
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    minActiveY: Float,
+    maxActiveY: Float,
+  ): List<SplitPiece> {
+    // Ensure y1 >= y2 (bottom-to-top) when splitting
+    var ax = x1
+    var ay = y1
+    var bx = x2
+    var by = y2
+    if (ay < by) {
+      ax = x2; ay = y2; bx = x1; by = y1
+    }
+    if (ay <= minActiveY || by >= maxActiveY) return emptyList()
+
+    val out = mutableListOf<SplitPiece>()
+    var curX = ax
+    var curY = ay
+    if (ay > maxActiveY) {
+      val t = ((maxActiveY - ay) / (by - ay)).coerceIn(0f, 1f)
+      val ix = ax + (bx - ax) * t
+      out.add(SplitPiece(ax, ay, ix, maxActiveY, false))
+      curX = ix
+      curY = maxActiveY
+    }
+    if (by < minActiveY) {
+      val t = ((minActiveY - curY) / (by - curY)).coerceIn(0f, 1f)
+      val ix = curX + (bx - curX) * t
+      out.add(SplitPiece(curX, curY, ix, minActiveY, true))
+      out.add(SplitPiece(ix, minActiveY, bx, by, false))
+    } else {
+      out.add(SplitPiece(curX, curY, bx, by, true))
+    }
+    return out
+  }
+
+  private fun pointToSegmentDistance(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+    val dx = x2 - x1
+    val dy = y2 - y1
+    val lenSq = dx * dx + dy * dy
+    if (lenSq < 0.001f) return hypot(px - x1, py - y1)
+    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+    return hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+  }
+
+  private fun matchesTurnDirection(
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    turnY: Float,
+    maneuver: ManeuverType,
+  ): Boolean {
+    val midY = (y1 + y2) * 0.5f
+    if (abs(midY - turnY) > 55f && maneuver != ManeuverType.STRAIGHT) return false
+    val maxX = maxOf(x1, x2)
+    val minX = minOf(x1, x2)
+    return when (maneuver) {
+      ManeuverType.RIGHT, ManeuverType.SLIGHT_RIGHT -> maxX > VEHICLE_X + 10f
+      ManeuverType.LEFT, ManeuverType.SLIGHT_LEFT -> minX < VEHICLE_X - 10f
+      else -> true
+    }
+  }
+
+  private fun normalizeStreetToken(name: String): String {
+    val stripped = VietnameseTextUtils.stripAccents(name).lowercase().trim()
+    return stripped
+      .removePrefix("duong ")
+      .removePrefix("pho ")
+      .removePrefix("dai lo ")
+      .removePrefix("hem ")
+      .removePrefix("ngo ")
+      .removePrefix("quoc lo ")
+      .removePrefix("tinh lo ")
+      .replace(Regex("[^a-z0-9 ]"), " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+  }
+
+  private fun buildFallbackGuidanceRoute(
+    maneuver: ManeuverType,
+    distanceToTurnMeters: Int,
+    pxPerMeter: Float,
+    includeApproach: Boolean,
+    includeTurnLeg: Boolean,
+  ): List<VectorSegment> {
+    val rawTurnPx = distanceToTurnMeters.coerceIn(10, 260) * pxPerMeter
+    // Keep turn corner inside the unobstructed visible map band (y = 78..146)
+    val turnY = (VEHICLE_Y - rawTurnPx).coerceIn(78f, 146f)
+    val out = mutableListOf<VectorSegment>()
+
+    if (includeApproach) {
+      val endY = if (maneuver == ManeuverType.STRAIGHT) 72f else turnY
+      out.add(
+        VectorSegment(
+          x1 = VEHICLE_X.toInt(),
+          y1 = VEHICLE_Y.toInt(),
+          x2 = VEHICLE_X.toInt(),
+          y2 = endY.toInt(),
+          isPrimary = true,
+        )
+      )
+    }
+
+    if (!includeTurnLeg) return out
+
+    when (maneuver) {
+      ManeuverType.STRAIGHT -> {
+        if (!includeApproach) {
+          out.add(VectorSegment(120, turnY.toInt(), 120, 72, isPrimary = true))
+        }
+      }
+      ManeuverType.RIGHT -> {
+        out.add(VectorSegment(120, turnY.toInt(), 202, turnY.toInt(), isPrimary = true))
+      }
+      ManeuverType.LEFT -> {
+        out.add(VectorSegment(120, turnY.toInt(), 38, turnY.toInt(), isPrimary = true))
+      }
+      ManeuverType.SLIGHT_RIGHT -> {
+        out.add(VectorSegment(120, turnY.toInt(), 176, (turnY - 46f).coerceAtLeast(66f).toInt(), isPrimary = true))
+      }
+      ManeuverType.SLIGHT_LEFT -> {
+        out.add(VectorSegment(120, turnY.toInt(), 64, (turnY - 46f).coerceAtLeast(66f).toInt(), isPrimary = true))
+      }
+      ManeuverType.U_TURN -> {
+        val ty = turnY.toInt()
+        out.add(VectorSegment(120, ty, 92, ty, isPrimary = true))
+        out.add(VectorSegment(92, ty, 92, 160, isPrimary = true))
+      }
+      ManeuverType.ROUNDABOUT -> {
+        val cy = turnY.toInt()
+        val r = 14
+        out.add(VectorSegment(120, cy + r, 120 + r, cy, isPrimary = true))
+        out.add(VectorSegment(120 + r, cy, 198, cy, isPrimary = true))
+      }
+      ManeuverType.DESTINATION -> Unit
+    }
+    return out
   }
 
   fun ramerDouglasPeucker(
@@ -352,13 +638,14 @@ class OverpassEngine {
       val geom = elem.optJSONArray("geometry") ?: continue
       val tags = elem.optJSONObject("tags")
       val highway = tags?.optString("highway", "residential") ?: "residential"
+      val roadName = tags?.optString("name", "") ?: ""
       val pts = ArrayList<GeoPoint>(geom.length())
       for (j in 0 until geom.length()) {
         val node = geom.optJSONObject(j) ?: continue
         pts.add(GeoPoint(node.optDouble("lat"), node.optDouble("lon")))
       }
       if (pts.size >= 2) {
-        list.add(RoadPolyline(pts, highway))
+        list.add(RoadPolyline(pts, highway, roadName))
       }
     }
     return list

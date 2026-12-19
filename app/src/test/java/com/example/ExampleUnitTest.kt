@@ -1,8 +1,11 @@
 package com.example
 
+import com.example.data.network.GeoPoint
+import com.example.data.network.RoadPolyline
 import com.example.data.network.SimulatedRoadGenerator
 import com.example.data.network.VectorMapProjector
 import com.example.domain.model.HudSettings
+import com.example.domain.model.ManeuverType
 import com.example.domain.model.NavTelemetry
 import com.example.domain.model.SimScenario
 import com.example.domain.util.HudPacketCodec
@@ -64,6 +67,47 @@ class ExampleUnitTest {
       "Delta packet (${delta.estimatedBytes}B) should be smaller than full (${full.estimatedBytes}B)",
       delta.estimatedBytes < full.estimatedBytes && delta.estimatedBytes <= 230,
     )
+  }
+
+  @Test
+  fun `only forward path ahead of vehicle is primary and behind vehicle stays grey`() {
+    val roads =
+      SimulatedRoadGenerator.buildScenarioRoads(SimScenario.URBAN_RIGHT, 10.7745, 106.7034, 100)
+    val projected = VectorMapProjector.projectRoadsHeadingUp(roads, 10.7745, 106.7034, 0f, 200)
+    val primarySegs = projected.filter { it.isPrimary }
+    val behindSegs = projected.filter { it.y1 > 166 || it.y2 > 166 }
+
+    assertTrue("Forward route must have primary segments", primarySegs.isNotEmpty())
+    assertTrue("Every primary segment must stay ahead of or at vehicle (y <= 165)", primarySegs.all { it.y1 <= 165 && it.y2 <= 165 })
+    assertTrue("Road behind vehicle should exist as secondary grey", behindSegs.isNotEmpty() && behindSegs.none { it.isPrimary })
+  }
+
+  @Test
+  fun `overpass primary highway unrelated to turn stays grey while maneuver guidance highlights turn`() {
+    // Distant primary highway 120m east should NOT be highlighted cyan as the route
+    val distantPrimary =
+      RoadPolyline(
+        points = listOf(GeoPoint(10.7735, 106.7045), GeoPoint(10.7760, 106.7045)),
+        highwayType = "primary",
+        name = "Xa Lo Ha Noi",
+      )
+    val projected =
+      VectorMapProjector.projectRoadsHeadingUp(
+        roads = listOf(distantPrimary),
+        centerLat = 10.7745,
+        centerLon = 106.7034,
+        bearingDeg = 0f,
+        radiusMeters = 200,
+        maneuver = ManeuverType.LEFT,
+        distanceToTurnMeters = 80,
+        targetStreetName = "Nguyen Hue",
+        includeFallbackGuidance = true,
+      )
+
+    val primary = projected.filter { it.isPrimary }
+    val secondary = projected.filter { !it.isPrimary }
+    assertTrue("Unrelated primary highway should remain secondary grey", secondary.isNotEmpty())
+    assertTrue("Live guidance should highlight left turn path", primary.any { it.x2 < 120 })
   }
 
   @Test

@@ -95,7 +95,25 @@ object NavStateBus {
     continueIntent: PendingIntent?,
   ) {
     pendingContinueIntent = continueIntent
+    val currentSettings = _settings.value
+    val mapEnabled = currentSettings.showVectorMap && currentSettings.hudStyle != HudStyle.MINIMAL_HUD
     _telemetry.update { cur ->
+      val updatedRoads =
+        if (mapEnabled) {
+          VectorMapProjector.projectRoadsHeadingUp(
+            roads = overpassEngine.getCachedRoadsSnapshot(),
+            centerLat = cur.latitude,
+            centerLon = cur.longitude,
+            bearingDeg = cur.bearingDeg,
+            radiusMeters = currentSettings.mapZoomRadiusMeters,
+            maneuver = maneuver,
+            distanceToTurnMeters = distanceMeters,
+            targetStreetName = streetName,
+            includeFallbackGuidance = true,
+          )
+        } else {
+          emptyList()
+        }
       cur.copy(
         maneuver = maneuver,
         distanceToTurnMeters = distanceMeters,
@@ -106,7 +124,7 @@ object NavStateBus {
         isSimulated = false,
         activeScenario = null,
         hasNextLegPrompt = continueIntent != null,
-        vectorRoads = if (cur.isSimulated) emptyList() else cur.vectorRoads,
+        vectorRoads = updatedRoads,
         timestampMs = System.currentTimeMillis(),
       )
     }
@@ -123,20 +141,25 @@ object NavStateBus {
       val currentSettings = _settings.value
       val mapEnabled = currentSettings.showVectorMap && currentSettings.hudStyle != HudStyle.MINIMAL_HUD
       val radius = currentSettings.mapZoomRadiusMeters
+      val snapshotTelemetry = _telemetry.value
 
-      // 1. Immediately project cached roads in < 1ms and push GPS/speed/heading to watch with ZERO network lag
+      // 1. Immediately project cached roads + live maneuver guidance in < 1ms with ZERO network lag
       val cachedRoads = if (mapEnabled) overpassEngine.getCachedRoadsSnapshot() else emptyList()
       val immediateProjected =
-        if (mapEnabled && cachedRoads.isNotEmpty()) {
+        if (mapEnabled) {
           VectorMapProjector.projectRoadsHeadingUp(
             roads = cachedRoads,
             centerLat = lat,
             centerLon = lon,
             bearingDeg = bearingDeg,
             radiusMeters = radius,
+            maneuver = snapshotTelemetry.maneuver,
+            distanceToTurnMeters = snapshotTelemetry.distanceToTurnMeters,
+            targetStreetName = snapshotTelemetry.streetName,
+            includeFallbackGuidance = true,
           )
         } else {
-          if (mapEnabled) _telemetry.value.vectorRoads else emptyList()
+          emptyList()
         }
 
       val prevBearing = lastTrackedBearing
@@ -172,6 +195,10 @@ object NavStateBus {
               centerLon = latest.longitude,
               bearingDeg = latest.bearingDeg,
               radiusMeters = _settings.value.mapZoomRadiusMeters,
+              maneuver = latest.maneuver,
+              distanceToTurnMeters = latest.distanceToTurnMeters,
+              targetStreetName = latest.streetName,
+              includeFallbackGuidance = true,
             )
           _telemetry.update { cur ->
             cur.copy(vectorRoads = freshProjected, timestampMs = System.currentTimeMillis())
