@@ -14,6 +14,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.content.ContextCompat
 import com.example.domain.model.ManeuverType
+import com.google.android.gms.location.LocationServices
 import java.util.Locale
 import java.util.regex.Pattern
 import kotlin.math.abs
@@ -82,9 +83,15 @@ class MapsNotificationListenerService : NotificationListenerService() {
     if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
     val extras = notification.extras ?: return
 
+    val textLines =
+      extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        ?.joinToString(" · ") { it.toString().trim() }
+        .orEmpty()
     val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
     val titleBig = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()?.trim().orEmpty()
-    val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+    val text =
+      extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        .ifBlank { textLines }
     val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
     val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
     val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString()?.trim().orEmpty()
@@ -127,7 +134,7 @@ class MapsNotificationListenerService : NotificationListenerService() {
 
     val now = System.currentTimeMillis()
     val sig = "${maneuver.code}|$distMeters|$streetName"
-    if (!forceLog && sig == lastNotifSig && (now - lastNotifSentMs) < 1200L) {
+    if (!forceLog && sig == lastNotifSig && (now - lastNotifSentMs) < 400L) {
       return
     }
     lastNotifSig = sig
@@ -409,6 +416,7 @@ class MapsNotificationListenerService : NotificationListenerService() {
           else -> raw
         }.substringBefore(" · ")
           .substringBefore(" • ")
+          .substringBefore("\n")
           .trim()
 
       val isOnlyDistOrEta =

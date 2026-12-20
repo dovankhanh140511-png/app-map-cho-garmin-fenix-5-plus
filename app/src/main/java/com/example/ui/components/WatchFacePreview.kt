@@ -107,6 +107,17 @@ private fun paletteFor(theme: WatchColorTheme): WatchPalette =
         speedBg = Color(0xFF0D2614),
         accent = Color(0xFF4ADE80),
       )
+    WatchColorTheme.NIGHT_ULTRA_MIP ->
+      WatchPalette(
+        bg = Color(0xFF000000),
+        secondaryRoad = Color(0xFF334155),
+        primaryRoad = Color(0xFF00E5FF),
+        arrowColor = Color(0xFFFFD600),
+        textPrimary = Color(0xFFFFFFFF),
+        textMuted = Color(0xFF94A3B8),
+        speedBg = Color(0xFF000000),
+        accent = Color(0xFF00E5FF),
+      )
   }
 
 private fun pairRoadSegments(
@@ -345,7 +356,9 @@ fun FenixWatchPreview(
               style = Stroke(width = 1f * scaleFactor),
             )
 
-            // Draw secondary roads first, primary route on top
+            // Draw secondary roads first (thin 2.2px in Night MIP mode), primary route on top
+            val isNightUltra = settings.colorTheme == WatchColorTheme.NIGHT_ULTRA_MIP
+            val secondaryStroke = if (isNightUltra) 2.2f else 3.5f
             for (pair in pairedSegments) {
               if (pair.to.isPrimary) continue
               val prev = pair.from
@@ -357,7 +370,7 @@ fun FenixWatchPreview(
                 color = palette.secondaryRoad.copy(alpha = if (prev == null) t else 1f),
                 start = Offset(wx(x1), wy(y1)),
                 end = Offset(wx(x2), wy(y2)),
-                strokeWidth = 3.5f * scaleFactor,
+                strokeWidth = secondaryStroke * scaleFactor,
                 cap = StrokeCap.Round,
               )
             }
@@ -368,8 +381,16 @@ fun FenixWatchPreview(
               val y1 = if (prev != null) prev.y1 + (pair.to.y1 - prev.y1) * t else pair.to.y1.toFloat()
               val x2 = if (prev != null) prev.x2 + (pair.to.x2 - prev.x2) * t else pair.to.x2.toFloat()
               val y2 = if (prev != null) prev.y2 + (pair.to.y2 - prev.y2) * t else pair.to.y2.toFloat()
+              val alpha = if (prev == null) t else 1f
               drawLine(
-                color = palette.primaryRoad.copy(alpha = if (prev == null) t else 1f),
+                color = palette.bg.copy(alpha = 0.78f * alpha),
+                start = Offset(wx(x1), wy(y1)),
+                end = Offset(wx(x2), wy(y2)),
+                strokeWidth = 8.2f * scaleFactor,
+                cap = StrokeCap.Round,
+              )
+              drawLine(
+                color = palette.primaryRoad.copy(alpha = alpha),
                 start = Offset(wx(x1), wy(y1)),
                 end = Offset(wx(x2), wy(y2)),
                 strokeWidth = 5.5f * scaleFactor,
@@ -379,27 +400,29 @@ fun FenixWatchPreview(
 
             // Straight-ahead watch direction beam + position ring + chevron at (120, 165)
             val carPivot = Offset(wx(120f), wy(165f))
-            val beamPath =
-              Path().apply {
-                moveTo(wx(120f), wy(162f))
-                lineTo(wx(120f - 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
-                lineTo(wx(120f + 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
-                close()
-              }
-            drawPath(
-              path = beamPath,
-              brush =
-                Brush.verticalGradient(
-                  colors = listOf(Color.Transparent, palette.primaryRoad.copy(alpha = 0.28f)),
-                  startY = wy(120f),
-                  endY = wy(166f),
-                ),
-            )
-            drawCircle(
-              color = palette.arrowColor.copy(alpha = 0.24f),
-              radius = 15f * scaleFactor * navBeamPulse,
-              center = carPivot,
-            )
+            if (settings.colorTheme != WatchColorTheme.NIGHT_ULTRA_MIP) {
+              val beamPath =
+                Path().apply {
+                  moveTo(wx(120f), wy(162f))
+                  lineTo(wx(120f - 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                  lineTo(wx(120f + 22f * navBeamPulse), wy(162f - 40f * navBeamPulse))
+                  close()
+                }
+              drawPath(
+                path = beamPath,
+                brush =
+                  Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, palette.primaryRoad.copy(alpha = 0.28f)),
+                    startY = wy(120f),
+                    endY = wy(166f),
+                  ),
+              )
+              drawCircle(
+                color = palette.arrowColor.copy(alpha = 0.24f),
+                radius = 15f * scaleFactor * navBeamPulse,
+                center = carPivot,
+              )
+            }
             val carPath =
               Path().apply {
                 moveTo(wx(120f), wy(152f))
@@ -619,17 +642,19 @@ fun FenixWatchPreview(
           style = Stroke(width = 4f * scaleFactor, cap = StrokeCap.Round),
         )
 
-        // Subtle MIP glass diagonal sheen
-        drawCircle(
-          brush =
-            Brush.linearGradient(
-              colors = listOf(Color.White.copy(alpha = 0.09f), Color.Transparent),
-              start = Offset(center.x - screenRadius, center.y - screenRadius),
-              end = Offset(center.x + screenRadius * 0.2f, center.y + screenRadius * 0.2f),
-            ),
-          radius = screenRadius,
-          center = center,
-        )
+        // Subtle MIP glass diagonal sheen (omitted in Night Ultra MIP for deep pure black)
+        if (settings.colorTheme != WatchColorTheme.NIGHT_ULTRA_MIP) {
+          drawCircle(
+            brush =
+              Brush.linearGradient(
+                colors = listOf(Color.White.copy(alpha = 0.09f), Color.Transparent),
+                start = Offset(center.x - screenRadius, center.y - screenRadius),
+                end = Offset(center.x + screenRadius * 0.2f, center.y + screenRadius * 0.2f),
+              ),
+            radius = screenRadius,
+            center = center,
+          )
+        }
       }
     }
   }

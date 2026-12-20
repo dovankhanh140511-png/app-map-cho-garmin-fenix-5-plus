@@ -1,6 +1,7 @@
 package com.example.ui.strings
 
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.AutoNightTrigger
 import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.HudStyle
 import com.example.domain.model.ManeuverType
@@ -48,6 +49,12 @@ data class UiStrings(
   val settingsAppearanceSection: String,
   val languageLabel: String,
   val themeModeLabel: String,
+  val autoNightTitle: String,
+  val autoNightDesc: String,
+  val autoNightTriggerLabel: String,
+  val autoNightActiveBadge: String,
+  val autoNightDayBadge: String,
+  val nightMipStudioBadge: String,
   val mapSpeedSection: String,
   val showVectorMapLabel: String,
   val showVectorMapDesc: String,
@@ -149,12 +156,27 @@ object AppStringsProvider {
         WatchColorTheme.HIGH_CONTRAST_DARK -> "Nền đen tương phản"
         WatchColorTheme.DAYLIGHT_WHITE -> "Nền trắng ngoài nắng"
         WatchColorTheme.TACTICAL_GREEN -> "Xanh Tactical"
+        WatchColorTheme.NIGHT_ULTRA_MIP -> "Đêm MIP tiết kiệm"
       }
     } else {
       when (theme) {
         WatchColorTheme.HIGH_CONTRAST_DARK -> "High-Contrast Dark"
         WatchColorTheme.DAYLIGHT_WHITE -> "Daylight White"
         WatchColorTheme.TACTICAL_GREEN -> "Tactical Green"
+        WatchColorTheme.NIGHT_ULTRA_MIP -> "Night Ultra MIP"
+      }
+    }
+
+  fun nightTriggerLabel(trigger: AutoNightTrigger, lang: AppLanguage): String =
+    if (lang == AppLanguage.VI) {
+      when (trigger) {
+        AutoNightTrigger.SOLAR_GPS -> "Hoàng hôn GPS (dự phòng 18h–06h)"
+        AutoNightTrigger.SCHEDULE_18_06 -> "Cố định 18:00 – 06:00"
+      }
+    } else {
+      when (trigger) {
+        AutoNightTrigger.SOLAR_GPS -> "GPS Sunset (18:00–06:00 fallback)"
+        AutoNightTrigger.SCHEDULE_18_06 -> "Fixed 18:00 – 06:00"
       }
     }
 
@@ -269,6 +291,12 @@ object AppStringsProvider {
       settingsAppearanceSection = "Giao diện & Ngôn ngữ",
       languageLabel = "Ngôn ngữ hiển thị",
       themeModeLabel = "Chế độ Sáng / Tối",
+      autoNightTitle = "Tự động Chế độ Đêm MIP (Đồng hồ + App)",
+      autoNightDesc = "Chuyển nền đen sâu, giữ tuyến đường sáng rõ để tiết kiệm pin tối đa khi đi đêm",
+      autoNightTriggerLabel = "Điều kiện tự động chuyển tối",
+      autoNightActiveBadge = "Đang bật Đêm MIP",
+      autoNightDayBadge = "Chế độ Ban ngày",
+      nightMipStudioBadge = "Đang tự động bật Đêm MIP tiết kiệm pin",
       mapSpeedSection = "Bản đồ vector & Tốc độ",
       showVectorMapLabel = "Hiện bản đồ đường phố vector",
       showVectorMapDesc = "Chiếu Heading-Up từ Overpass API (< 400 bytes)",
@@ -346,6 +374,12 @@ object AppStringsProvider {
       settingsAppearanceSection = "Appearance & Language",
       languageLabel = "App Language",
       themeModeLabel = "Light / Dark Theme",
+      autoNightTitle = "Auto Night MIP Mode (Watch + App)",
+      autoNightDesc = "Deep black background with high-contrast route to maximize night battery",
+      autoNightTriggerLabel = "Automatic night trigger",
+      autoNightActiveBadge = "Night MIP Active",
+      autoNightDayBadge = "Daylight Active",
+      nightMipStudioBadge = "Auto Night MIP Power-Save Active",
       mapSpeedSection = "Vector Map & Speed",
       showVectorMapLabel = "Show Vector Street Map",
       showVectorMapDesc = "Heading-Up Overpass projection (< 400 bytes)",

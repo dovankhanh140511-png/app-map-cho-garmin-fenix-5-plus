@@ -81,6 +81,7 @@ object HudPacketCodec {
     telemetry: NavTelemetry,
     settings: HudSettings,
     includeRoads: Boolean = true,
+    includeSettings: Boolean = true,
   ): EncodedPacket {
     val streetForWatch = VietnameseTextUtils.formatStreetForWatch(
       telemetry.streetName,
@@ -99,21 +100,25 @@ object HudPacketCodec {
       "dt" to distText,
       "st" to streetForWatch,
       "sp" to displaySpeed.coerceAtLeast(0),
-      "su" to settings.speedUnit.id,
       "pr" to progressPct,
-      "hs" to settings.hudStyle.id,
-      "ct" to settings.colorTheme.id,
-      "tp" to settings.textPreset.id,
-      "sm" to if (settings.showVectorMap) 1 else 0,
-      "ss" to if (settings.showSpeed) 1 else 0,
-      "vl" to settings.vibrationLevel.id,
-      "vf" to settings.alertDistanceFarMeters,
-      "vn" to settings.alertDistanceNearMeters,
-      "zm" to settings.mapZoomRadiusMeters,
       "hd" to headingDeg,
       "td" to turnDelta,
       "pm" to 0,
     )
+
+    if (includeSettings) {
+      basePayload["su"] = settings.speedUnit.id
+      basePayload["hs"] = settings.hudStyle.id
+      basePayload["ct"] = settings.colorTheme.id
+      basePayload["tp"] = settings.textPreset.id
+      basePayload["sm"] = if (settings.showVectorMap) 1 else 0
+      basePayload["ss"] = if (settings.showSpeed) 1 else 0
+      basePayload["vl"] = settings.vibrationLevel.id
+      basePayload["vf"] = settings.alertDistanceFarMeters
+      basePayload["vn"] = settings.alertDistanceNearMeters
+      basePayload["zm"] = settings.mapZoomRadiusMeters
+      basePayload["nm"] = if (settings.colorTheme == com.example.domain.model.WatchColorTheme.NIGHT_ULTRA_MIP) 1 else 0
+    }
 
     // Estimate fixed overhead: each key ~4 bytes + int 5 bytes or string length+3
     var fixedBytes = 16 // header

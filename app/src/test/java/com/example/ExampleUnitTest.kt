@@ -4,13 +4,20 @@ import com.example.data.network.GeoPoint
 import com.example.data.network.RoadPolyline
 import com.example.data.network.SimulatedRoadGenerator
 import com.example.data.network.VectorMapProjector
+import com.example.domain.model.AutoNightTrigger
 import com.example.domain.model.HudSettings
 import com.example.domain.model.ManeuverType
 import com.example.domain.model.NavTelemetry
 import com.example.domain.model.SimScenario
+import com.example.domain.model.ThemeMode
+import com.example.domain.model.WatchColorTheme
 import com.example.domain.util.HudPacketCodec
+import com.example.domain.util.NightModeEvaluator
 import com.example.domain.util.VietnameseTextUtils
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -111,9 +118,126 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun `delta packet without roads or unchanged settings stays ultra compact`() {
+    val roads =
+      SimulatedRoadGenerator.buildScenarioRoads(SimScenario.URBAN_RIGHT, 10.7745, 106.7034, 120)
+    val projected = VectorMapProjector.projectRoadsHeadingUp(roads, 10.7745, 106.7034, 0f, 200)
+    val telemetry = NavTelemetry(
+      streetName = "Le Loi",
+      bearingDeg = 90f,
+      vectorRoads = projected,
+    )
+    val ultraDelta = HudPacketCodec.buildWatchPayload(
+      telemetry = telemetry,
+      settings = HudSettings(),
+      includeRoads = false,
+      includeSettings = false,
+    )
+
+    assertTrue("Ultra-delta must omit 'hs'", !ultraDelta.payload.containsKey("hs"))
+    assertTrue("Ultra-delta must omit 'rd'", !ultraDelta.payload.containsKey("rd"))
+    assertTrue(
+      "Ultra-delta (${ultraDelta.estimatedBytes}B) should stay <= 135B",
+      ultraDelta.estimatedBytes <= 135,
+    )
+  }
+
+  @Test
+  fun `cross street intersection highlights only guided right branch and keeps opposite side and straight past turn grey`() {
+    val centerLat = 10.7745
+    val centerLon = 106.7034
+    val mPerLat = 111320.0
+    val mPerLon = 111320.0 * kotlin.math.cos(Math.toRadians(centerLat))
+
+    fun pt(eastM: Double, northM: Double) =
+      GeoPoint(centerLat + northM / mPerLat, centerLon + eastM / mPerLon)
+
+    // Approach street running straight north (-60m .. +180m)
+    val avenue = RoadPolyline(listOf(pt(0.0, -60.0), pt(0.0, 180.0)), "secondary", "Le Loi")
+    // Cross street running both west (-140m) and east (+140m) at +80m ahead
+    val crossStreet = RoadPolyline(listOf(pt(-140.0, 80.0), pt(140.0, 80.0)), "tertiary", "Nguyen Hue")
+
+    val projected = VectorMapProjector.projectRoadsHeadingUp(
+      roads = listOf(avenue, crossStreet),
+      centerLat = centerLat,
+      centerLon = centerLon,
+      bearingDeg = 0f,
+      radiusMeters = 200,
+      maneuver = ManeuverType.RIGHT,
+      distanceToTurnMeters = 80,
+      targetStreetName = "Nguyen Hue",
+      includeFallbackGuidance = true,
+    )
+
+    val primary = projected.filter { it.isPrimary }
+    val secondary = projected.filter { !it.isPrimary }
+
+    assertTrue("Must highlight approach and right turn branch", primary.isNotEmpty())
+    assertTrue("No primary segment may go to the left side of the intersection", primary.all { it.x1 >= 118 && it.x2 >= 118 })
+    assertTrue("Behind-vehicle, straight-past-turn, and left cross-street must stay grey", secondary.any { it.x1 < 115 || it.x2 < 115 })
+  }
+
+  @Test
   fun `ramer douglas peucker simplifies collinear points`() {
     val line = listOf(0.0 to 0.0, 50.0 to 0.5, 100.0 to 0.0)
     val simplified = VectorMapProjector.ramerDouglasPeucker(line, 5.0)
     assertEquals(2, simplified.size)
+  }
+
+  @Test
+  fun `night mode evaluator triggers on 18_00 to 06_00 schedule and preserves daytime`() {
+    val hcmZone = ZoneId.of("Asia/Ho_Chi_Minh")
+    val settings = HudSettings(autoNightEnabled = true, autoNightTrigger = AutoNightTrigger.SCHEDULE_18_06)
+
+    val nightTime = ZonedDateTime.of(2025, 6, 21, 21, 0, 0, 0, hcmZone).toInstant().toEpochMilli()
+    val earlyMorning = ZonedDateTime.of(2025, 6, 21, 5, 30, 0, 0, hcmZone).toInstant().toEpochMilli()
+    val noonTime = ZonedDateTime.of(2025, 6, 21, 12, 0, 0, 0, hcmZone).toInstant().toEpochMilli()
+
+    assertTrue(NightModeEvaluator.evaluate(settings, 10.7745, 106.7034, nightTime, hcmZone).isNightActive)
+    assertTrue(NightModeEvaluator.evaluate(settings, 10.7745, 106.7034, earlyMorning, hcmZone).isNightActive)
+    assertFalse(NightModeEvaluator.evaluate(settings, 10.7745, 106.7034, noonTime, hcmZone).isNightActive)
+  }
+
+  @Test
+  fun `night mode evaluator calculates GPS sunset sunrise and falls back cleanly when GPS missing`() {
+    val hcmZone = ZoneId.of("Asia/Ho_Chi_Minh")
+    val settings = HudSettings(
+      autoNightEnabled = true,
+      autoNightTrigger = AutoNightTrigger.SOLAR_GPS,
+      themeMode = ThemeMode.LIGHT,
+      colorTheme = WatchColorTheme.DAYLIGHT_WHITE,
+    )
+
+    val nightMillis = ZonedDateTime.of(2025, 6, 21, 20, 30, 0, 0, hcmZone).toInstant().toEpochMilli()
+    val middayMillis = ZonedDateTime.of(2025, 6, 21, 12, 0, 0, 0, hcmZone).toInstant().toEpochMilli()
+
+    val hcmNight = NightModeEvaluator.evaluate(settings, 10.7745, 106.7034, nightMillis, hcmZone)
+    assertTrue("Expected GPS solar calculation active", hcmNight.usingGpsSolar)
+    assertTrue("20:30 in HCM should be night", hcmNight.isNightActive)
+    assertTrue("Sunrise should start around 05:xx", hcmNight.sunriseLabel.startsWith("05:"))
+    assertTrue("Sunset should start around 18:xx", hcmNight.sunsetLabel.startsWith("18:"))
+
+    val hcmDay = NightModeEvaluator.evaluate(settings, 10.7745, 106.7034, middayMillis, hcmZone)
+    assertFalse("12:00 in HCM should be daylight", hcmDay.isNightActive)
+
+    val noGpsFallback = NightModeEvaluator.evaluate(settings, 0.0, 0.0, nightMillis, hcmZone)
+    assertFalse("Missing GPS (0,0) should fall back to schedule", noGpsFallback.usingGpsSolar)
+    assertTrue("20:30 should still activate night via 18:00-06:00 fallback", noGpsFallback.isNightActive)
+    assertEquals("18:00", noGpsFallback.sunsetLabel)
+    assertEquals("06:00", noGpsFallback.sunriseLabel)
+
+    // Verify effectiveSettings + packet encoding
+    val effective = NightModeEvaluator.effectiveSettings(settings, hcmNight)
+    assertEquals(ThemeMode.DARK, effective.themeMode)
+    assertEquals(WatchColorTheme.NIGHT_ULTRA_MIP, effective.colorTheme)
+
+    val payload = HudPacketCodec.buildWatchPayload(
+      telemetry = NavTelemetry(streetName = "Le Loi"),
+      settings = effective,
+      includeRoads = false,
+      includeSettings = true,
+    )
+    assertEquals(WatchColorTheme.NIGHT_ULTRA_MIP.id, payload.payload["ct"])
+    assertEquals(1, payload.payload["nm"])
   }
 }

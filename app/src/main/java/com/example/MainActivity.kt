@@ -84,13 +84,13 @@ class MainActivity : ComponentActivity() {
     enableEdgeToEdge()
     setContent {
       val viewModel: HudViewModel = viewModel()
-      val settings by viewModel.settings.collectAsStateWithLifecycle()
+      val effectiveSettings by viewModel.effectiveSettings.collectAsStateWithLifecycle()
 
       LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshPermissions()
       }
 
-      FenixHudTheme(themeMode = settings.themeMode) {
+      FenixHudTheme(themeMode = effectiveSettings.themeMode) {
         FenixHudRoot(viewModel = viewModel)
       }
     }
@@ -101,6 +101,8 @@ class MainActivity : ComponentActivity() {
 private fun FenixHudRoot(viewModel: HudViewModel) {
   val context = LocalContext.current
   val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val effectiveSettings by viewModel.effectiveSettings.collectAsStateWithLifecycle()
+  val nightModeStatus by viewModel.nightModeStatus.collectAsStateWithLifecycle()
   val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
   val watchStatus by viewModel.watchStatus.collectAsStateWithLifecycle()
   val isSimAutoPlaying by viewModel.isSimAutoPlaying.collectAsStateWithLifecycle()
@@ -222,6 +224,8 @@ private fun FenixHudRoot(viewModel: HudViewModel) {
             composable(ROUTE_STUDIO) {
               WatchStudioScreen(
                 settings = settings,
+                effectiveSettings = effectiveSettings,
+                nightModeStatus = nightModeStatus,
                 telemetry = telemetry,
                 isSimAutoPlaying = isSimAutoPlaying,
                 strings = strings,
@@ -236,10 +240,13 @@ private fun FenixHudRoot(viewModel: HudViewModel) {
             composable(ROUTE_SETTINGS) {
               SettingsScreen(
                 settings = settings,
+                nightModeStatus = nightModeStatus,
                 permissions = permissions,
                 strings = strings,
                 onSetLanguage = viewModel::setLanguage,
                 onSetThemeMode = viewModel::setThemeMode,
+                onSetAutoNightEnabled = viewModel::setAutoNightEnabled,
+                onSetAutoNightTrigger = viewModel::setAutoNightTrigger,
                 onSetShowVectorMap = viewModel::setShowVectorMap,
                 onSetMapZoomRadius = viewModel::setMapZoomRadius,
                 onSetShowSpeed = viewModel::setShowSpeed,

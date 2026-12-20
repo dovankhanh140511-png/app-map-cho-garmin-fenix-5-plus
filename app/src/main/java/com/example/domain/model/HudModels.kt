@@ -25,10 +25,20 @@ enum class HudStyle(val id: Int) {
 enum class WatchColorTheme(val id: Int) {
   HIGH_CONTRAST_DARK(0),
   DAYLIGHT_WHITE(1),
-  TACTICAL_GREEN(2);
+  TACTICAL_GREEN(2),
+  NIGHT_ULTRA_MIP(3);
 
   companion object {
     fun fromId(id: Int): WatchColorTheme = entries.firstOrNull { it.id == id } ?: HIGH_CONTRAST_DARK
+  }
+}
+
+enum class AutoNightTrigger(val id: Int) {
+  SOLAR_GPS(0),
+  SCHEDULE_18_06(1);
+
+  companion object {
+    fun fromId(id: Int): AutoNightTrigger = entries.firstOrNull { it.id == id } ?: SOLAR_GPS
   }
 }
 
@@ -95,6 +105,8 @@ enum class ConnectionStatus {
 data class HudSettings(
   val language: AppLanguage = AppLanguage.VI,
   val themeMode: ThemeMode = ThemeMode.SYSTEM,
+  val autoNightEnabled: Boolean = true,
+  val autoNightTrigger: AutoNightTrigger = AutoNightTrigger.SOLAR_GPS,
   val hudStyle: HudStyle = HudStyle.MAP_AND_HUD,
   val colorTheme: WatchColorTheme = WatchColorTheme.HIGH_CONTRAST_DARK,
   val textPreset: TextPreset = TextPreset.BALANCED,
@@ -108,6 +120,13 @@ data class HudSettings(
   val alertDistanceNearMeters: Int = 30,
   val updateIntervalSeconds: Int = 1,
   val batteryOemConfirmed: Boolean = false,
+)
+
+data class NightModeStatus(
+  val isNightActive: Boolean = false,
+  val sunsetLabel: String = "18:00",
+  val sunriseLabel: String = "06:00",
+  val usingGpsSolar: Boolean = false,
 )
 
 data class VectorSegment(

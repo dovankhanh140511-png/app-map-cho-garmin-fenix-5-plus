@@ -16,8 +16,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.TripHistoryEntity
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.AutoNightTrigger
 import com.example.domain.model.HudSettings
 import com.example.domain.model.HudStyle
+import com.example.domain.model.NightModeStatus
 import com.example.domain.model.PacketLogEntry
 import com.example.domain.model.PermissionStatus
 import com.example.domain.model.SimScenario
@@ -27,9 +29,12 @@ import com.example.domain.model.ThemeMode
 import com.example.domain.model.VibrationLevel
 import com.example.domain.model.WatchColorTheme
 import com.example.domain.model.WatchStatus
+import com.example.domain.util.NightModeEvaluator
 import com.example.service.HudNavigationService
 import com.example.service.MapsNotificationListenerService
 import com.example.service.NavStateBus
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -37,6 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,9 +50,19 @@ import kotlinx.coroutines.launch
 class HudViewModel(application: Application) : AndroidViewModel(application) {
   init {
     NavStateBus.ensureInitialized(application.applicationContext)
+    prewarmLocation()
   }
 
   val settings: StateFlow<HudSettings> = NavStateBus.settings
+  val nightModeStatus: StateFlow<NightModeStatus> = NavStateBus.nightModeStatus
+  val effectiveSettings: StateFlow<HudSettings> =
+    combine(settings, nightModeStatus) { raw, night ->
+      NightModeEvaluator.effectiveSettings(raw, night)
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.Eagerly,
+      initialValue = NightModeEvaluator.effectiveSettings(settings.value, nightModeStatus.value),
+    )
   val telemetry = NavStateBus.telemetry
   val isLiveTrackingActive = NavStateBus.isLiveTrackingActive
   val watchStatus: StateFlow<WatchStatus> = NavStateBus.connectIqBridge.watchStatus
@@ -75,18 +91,56 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
         _permissions.value = readPermissionStatus(getApplication(), loaded.batteryOemConfirmed)
       }
     }
+    viewModelScope.launch {
+      while (isActive) {
+        delay(60_000L)
+        NavStateBus.refreshNightMode(forcePushIfChanged = true)
+      }
+    }
   }
 
   fun refreshPermissions() {
     val app = getApplication<Application>()
     val status = readPermissionStatus(app, NavStateBus.settings.value.batteryOemConfirmed)
     _permissions.value = status
+    NavStateBus.refreshNightMode(forcePushIfChanged = true)
+    if (status.locationAccess) {
+      prewarmLocation()
+    }
     viewModelScope.launch(Dispatchers.IO) {
       if (status.notificationAccess) {
         MapsNotificationListenerService.tryRequestRebind(app)
       }
       if (status.bluetoothAccess) {
         NavStateBus.refreshWatchConnection()
+      }
+    }
+  }
+
+  private fun prewarmLocation() {
+    val app = getApplication<Application>()
+    val hasFine =
+      ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_FINE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    val hasCoarse =
+      ContextCompat.checkSelfPermission(app, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    if (hasFine || hasCoarse) {
+      try {
+        val client = LocationServices.getFusedLocationProviderClient(app)
+        client.lastLocation.addOnSuccessListener { loc ->
+          if (loc != null) {
+            NavStateBus.prewarmLocation(loc.latitude, loc.longitude)
+          } else {
+            client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+              .addOnSuccessListener { fresh ->
+                if (fresh != null) {
+                  NavStateBus.prewarmLocation(fresh.latitude, fresh.longitude)
+                }
+              }
+          }
+        }
+      } catch (_: Throwable) {
       }
     }
   }
@@ -139,6 +193,10 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setLanguage(language: AppLanguage) = updateSettings(autoSync = false) { it.copy(language = language) }
   fun setThemeMode(mode: ThemeMode) = updateSettings(autoSync = false) { it.copy(themeMode = mode) }
+  fun setAutoNightEnabled(enabled: Boolean) =
+    updateSettings(autoSync = true) { it.copy(autoNightEnabled = enabled) }
+  fun setAutoNightTrigger(trigger: AutoNightTrigger) =
+    updateSettings(autoSync = true) { it.copy(autoNightTrigger = trigger) }
   fun setHudStyle(style: HudStyle) = updateSettings { it.copy(hudStyle = style) }
   fun setColorTheme(theme: WatchColorTheme) = updateSettings { it.copy(colorTheme = theme) }
   fun setTextPreset(preset: TextPreset) = updateSettings { it.copy(textPreset = preset) }
@@ -211,6 +269,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun openGoogleMaps(context: Context) {
+    prewarmLocation()
     if (!isLiveTrackingActive.value && _permissions.value.locationAccess) {
       _isSimAutoPlaying.value = false
       simLoopJob?.cancel()
@@ -219,6 +278,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
       } catch (_: Throwable) {
       }
     }
+    NavStateBus.pushToWatch(forceImmediate = true)
     try {
       val launchIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps")
       if (launchIntent != null) {

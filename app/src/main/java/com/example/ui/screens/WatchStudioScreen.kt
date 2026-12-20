@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.HudSettings
 import com.example.domain.model.HudStyle
 import com.example.domain.model.NavTelemetry
+import com.example.domain.model.NightModeStatus
 import com.example.domain.model.SimScenario
 import com.example.domain.model.TextPreset
 import com.example.domain.model.WatchColorTheme
@@ -63,6 +64,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun WatchStudioScreen(
   settings: HudSettings,
+  effectiveSettings: HudSettings,
+  nightModeStatus: NightModeStatus,
   telemetry: NavTelemetry,
   isSimAutoPlaying: Boolean,
   strings: UiStrings,
@@ -126,9 +129,24 @@ fun WatchStudioScreen(
           horizontalAlignment = Alignment.CenterHorizontally,
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+          if (settings.autoNightEnabled && nightModeStatus.isNightActive) {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.primaryContainer,
+              modifier = Modifier.testTag("studio_night_mip_badge"),
+            ) {
+              Text(
+                text = strings.nightMipStudioBadge,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+          }
+
           FenixWatchPreview(
             telemetry = telemetry,
-            settings = settings,
+            settings = effectiveSettings,
             modifier = Modifier.fillMaxWidth(0.78f),
           )
 
@@ -207,7 +225,7 @@ fun WatchStudioScreen(
       }
     }
 
-    // Watch MIP Color Theme Selector (3 themes)
+    // Watch MIP Color Theme Selector (4 themes including Night Ultra MIP)
     item {
       Card(
         shape = MaterialTheme.shapes.large,
@@ -216,9 +234,11 @@ fun WatchStudioScreen(
       ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
           Text(strings.colorThemeTitle, style = MaterialTheme.typography.titleMedium)
-          Row(
+          FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            maxItemsInEachRow = 2,
           ) {
             WatchColorTheme.entries.forEach { theme ->
               val selected = settings.colorTheme == theme
@@ -227,6 +247,7 @@ fun WatchStudioScreen(
                   WatchColorTheme.HIGH_CONTRAST_DARK -> Color(0xFF000000) to Color(0xFF00E5FF)
                   WatchColorTheme.DAYLIGHT_WHITE -> Color(0xFFF8FAFC) to Color(0xFF0057B8)
                   WatchColorTheme.TACTICAL_GREEN -> Color(0xFF050F07) to Color(0xFF4ADE80)
+                  WatchColorTheme.NIGHT_ULTRA_MIP -> Color(0xFF000000) to Color(0xFFFFD600)
                 }
               Column(
                 modifier =

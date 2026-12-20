@@ -36,6 +36,7 @@ class HudNavigationView extends WatchUi.View {
     hidden var mVibFar as Number = 100;
     hidden var mVibNear as Number = 30;
     hidden var mZoomRadius as Number = 200;
+    hidden var mNightMode as Number = 0;
 
     // Flat vector segments [x1, y1, x2, y2, ...] (up to 18 segments = 72 ints)
     hidden var mRoads as Array<Number>? = null;
@@ -108,8 +109,11 @@ class HudNavigationView extends WatchUi.View {
     }
 
     function onCompassTick() as Void {
-        // When compass is steady for > 2s, skip 2 out of 3 ticks to save MIP/CPU battery
-        if (mCompassIdleTicks >= 10 && (mCompassIdleTicks % 3) != 0) {
+        // When compass is steady, skip idle ticks (even more aggressively in Night MIP mode) to save MIP/CPU battery
+        var isNightMip = (mColorTheme == 3 || mNightMode == 1);
+        var idleGate = isNightMip ? 6 : 10;
+        var idleMod = isNightMip ? 5 : 3;
+        if (mCompassIdleTicks >= idleGate && (mCompassIdleTicks % idleMod) != 0) {
             mCompassIdleTicks += 1;
             return;
         }
@@ -179,9 +183,12 @@ class HudNavigationView extends WatchUi.View {
         v = data["vf"]; if (v instanceof Number) { mVibFar = v; }
         v = data["vn"]; if (v instanceof Number) { mVibNear = v; }
         v = data["zm"]; if (v instanceof Number) { mZoomRadius = v; }
+        v = data["nm"]; if (v instanceof Number) { mNightMode = v; }
         v = data["hd"]; if (v instanceof Number) { mHeading = v; }
         v = data["pm"]; if (v instanceof Number) { mPrimaryMask = v; }
         v = data["rd"]; if (v instanceof Array) { mRoads = v as Array<Number>; roadsUpdated = true; }
+
+        mAnimMaxSteps = (mColorTheme == 3 || mNightMode == 1) ? 5 : 9;
 
         if (mManeuver != mPrevManeuver) {
             mPrevManeuver = mManeuver;
@@ -192,7 +199,7 @@ class HudNavigationView extends WatchUi.View {
         if (hDiff < 0) { hDiff = -hDiff; }
 
         var nextRoads = mRoads;
-        var hasRoadMotion = (roadsUpdated && mSpeed > 3 && oldRoads != null && nextRoads != null);
+        var hasRoadMotion = (roadsUpdated && oldRoads != null && nextRoads != null);
         var hasHeadingMotion = (!mHasWatchCompass && hDiff >= 3);
 
         mPrevHeading = oldHeading;
@@ -431,6 +438,7 @@ class HudNavigationView extends WatchUi.View {
         var accentColor = Graphics.COLOR_BLUE;
         var beamColor = 0x004466;
 
+        var isNightUltra = (mColorTheme == 3);
         if (mColorTheme == 1) {
             bgColor = Graphics.COLOR_WHITE;
             roadColor = Graphics.COLOR_LT_GRAY;
@@ -447,6 +455,14 @@ class HudNavigationView extends WatchUi.View {
             mutedColor = Graphics.COLOR_GREEN;
             accentColor = Graphics.COLOR_GREEN;
             beamColor = 0x0D3B1A;
+        } else if (isNightUltra) {
+            bgColor = Graphics.COLOR_BLACK;
+            roadColor = Graphics.COLOR_DK_GRAY;
+            arrowColor = Graphics.COLOR_YELLOW;
+            textColor = Graphics.COLOR_WHITE;
+            mutedColor = Graphics.COLOR_LT_GRAY;
+            accentColor = 0x00FFFF;
+            beamColor = Graphics.COLOR_BLACK;
         }
 
         dc.setColor(bgColor, bgColor);
@@ -482,13 +498,15 @@ class HudNavigationView extends WatchUi.View {
             dc.drawCircle(cxRing, cyRing, rInner);
             dc.drawCircle(cxRing, cyRing, rOuter);
 
-            dc.setColor(beamColor, Graphics.COLOR_TRANSPARENT);
-            dc.fillPolygon(isRot90 ? mBeamPoly90 : mBeamPoly);
+            if (!isNightUltra) {
+                dc.setColor(beamColor, Graphics.COLOR_TRANSPARENT);
+                dc.fillPolygon(isRot90 ? mBeamPoly90 : mBeamPoly);
+            }
 
             if (mInterpLen > 0) {
-                // Secondary streets first
+                // Secondary streets first (1px thin in Night MIP mode to save pixel transitions)
                 dc.setColor(roadColor, Graphics.COLOR_TRANSPARENT);
-                dc.setPenWidth(2);
+                dc.setPenWidth(isNightUltra ? 1 : 2);
                 var i = 0;
                 var segIdx = 0;
                 while (i + 3 < mInterpLen) {
@@ -609,22 +627,26 @@ class HudNavigationView extends WatchUi.View {
             var unitTxt = (mSpeedUnit == 1) ? " mph" : " km/h";
             var spStr = mSpeed.toString() + unitTxt;
             // Side-by-side inside round bezel (total x = 52..188 fits safely inside y=188..214)
-            dc.setColor(bgColor, bgColor);
-            dc.fillRoundedRectangle(52, pillY, 76, 26, 11);
-            dc.fillRoundedRectangle(132, pillY, 56, 26, 11);
+            if (!isNightUltra) {
+                dc.setColor(bgColor, bgColor);
+                dc.fillRoundedRectangle(52, pillY, 76, 26, 11);
+                dc.fillRoundedRectangle(132, pillY, 56, 26, 11);
+            }
 
             dc.setColor(accentColor, Graphics.COLOR_TRANSPARENT);
             dc.drawRoundedRectangle(52, pillY, 76, 26, 11);
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
+            dc.setColor(isNightUltra ? mutedColor : Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
             dc.drawRoundedRectangle(132, pillY, 56, 26, 11);
 
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(90, pillY + 3, Graphics.FONT_XTINY, spStr, Graphics.TEXT_JUSTIFY_CENTER);
             dc.drawText(160, pillY + 3, Graphics.FONT_XTINY, compassTxt, Graphics.TEXT_JUSTIFY_CENTER);
         } else {
-            dc.setColor(bgColor, bgColor);
-            dc.fillRoundedRectangle(84, pillY, 72, 26, 11);
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
+            if (!isNightUltra) {
+                dc.setColor(bgColor, bgColor);
+                dc.fillRoundedRectangle(84, pillY, 72, 26, 11);
+            }
+            dc.setColor(isNightUltra ? mutedColor : Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
             dc.drawRoundedRectangle(84, pillY, 72, 26, 11);
             dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
             dc.drawText(120, pillY + 3, Graphics.FONT_XTINY, compassTxt, Graphics.TEXT_JUSTIFY_CENTER);

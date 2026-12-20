@@ -128,6 +128,22 @@ class HudNavigationService : Service() {
             .build()
         }
       client.requestLocationUpdates(request, fusedCallback, Looper.getMainLooper())
+      // Check lastLocation immediately, or grab a fast balanced one-shot fix if lastLocation is null
+      try {
+        client.lastLocation.addOnSuccessListener { loc ->
+          if (loc != null) {
+            handleNewLocation(loc)
+          } else {
+            client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+              .addOnSuccessListener { quickLoc ->
+                if (quickLoc != null) {
+                  handleNewLocation(quickLoc)
+                }
+              }
+          }
+        }
+      } catch (_: Throwable) {
+      }
     } catch (_: Throwable) {
       // Fallback to Android LocationManager on devices without Play Services
       try {
@@ -140,6 +156,10 @@ class HudNavigationService : Service() {
           legacyListener,
           Looper.getMainLooper(),
         )
+        val cached =
+          lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        if (cached != null) handleNewLocation(cached)
       } catch (_: Throwable) {
       }
     }
@@ -178,6 +198,7 @@ class HudNavigationService : Service() {
       when {
         speedKmh > STATIONARY_SPEED_THRESHOLD_KMH && location.hasBearing() -> location.bearing
         displacementBearing != null -> displacementBearing
+        location.hasBearing() -> location.bearing
         else -> null
       }
 
@@ -198,8 +219,10 @@ class HudNavigationService : Service() {
     val maneuverChanged = activeManeuverCode != lastDispatchedManeuverCode
     val sharpHeadingChange =
       speedKmh > STATIONARY_SPEED_THRESHOLD_KMH &&
-        absAngleDiff(lastBearingDeg, lastDispatchedBearingDeg) >= 15f &&
-        (now - lastDispatchMs >= 450L)
+        absAngleDiff(lastBearingDeg, lastDispatchedBearingDeg) >= 8f &&
+        (now - lastDispatchMs >= 400L)
+
+    val isFirstDispatch = (lastDispatchMs == 0L)
 
     // Adaptive Rate: configured interval (1-3s) while moving or maneuver/turn changed, 5s when stationary
     val requiredIntervalMs =
@@ -209,7 +232,7 @@ class HudNavigationService : Service() {
         STATIONARY_INTERVAL_MS
       }
 
-    if (now - lastDispatchMs >= requiredIntervalMs || sharpHeadingChange) {
+    if (isFirstDispatch || now - lastDispatchMs >= requiredIntervalMs || sharpHeadingChange) {
       lastDispatchMs = now
       lastDispatchedManeuverCode = activeManeuverCode
       lastDispatchedBearingDeg = lastBearingDeg

@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -34,7 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.AutoNightTrigger
 import com.example.domain.model.HudSettings
+import com.example.domain.model.NightModeStatus
 import com.example.domain.model.PermissionStatus
 import com.example.domain.model.SpeedUnit
 import com.example.domain.model.ThemeMode
@@ -47,10 +50,13 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
   settings: HudSettings,
+  nightModeStatus: NightModeStatus,
   permissions: PermissionStatus,
   strings: UiStrings,
   onSetLanguage: (AppLanguage) -> Unit,
   onSetThemeMode: (ThemeMode) -> Unit,
+  onSetAutoNightEnabled: (Boolean) -> Unit,
+  onSetAutoNightTrigger: (AutoNightTrigger) -> Unit,
   onSetShowVectorMap: (Boolean) -> Unit,
   onSetMapZoomRadius: (Int) -> Unit,
   onSetShowSpeed: (Boolean) -> Unit,
@@ -122,6 +128,55 @@ fun SettingsScreen(
               label = { Text(AppStringsProvider.themeModeLabel(mode, settings.language)) },
               modifier = Modifier.testTag("theme_mode_${mode.name}"),
             )
+          }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        ToggleRow(
+          title = strings.autoNightTitle,
+          subtitle = strings.autoNightDesc,
+          checked = settings.autoNightEnabled,
+          onCheckedChange = onSetAutoNightEnabled,
+          tag = "switch_auto_night",
+        )
+        AnimatedVisibility(visible = settings.autoNightEnabled) {
+          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = strings.autoNightTriggerLabel,
+              style = MaterialTheme.typography.labelLarge,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              AutoNightTrigger.entries.forEach { trigger ->
+                FilterChip(
+                  selected = settings.autoNightTrigger == trigger,
+                  onClick = { onSetAutoNightTrigger(trigger) },
+                  label = { Text(AppStringsProvider.nightTriggerLabel(trigger, settings.language)) },
+                  modifier = Modifier.testTag("night_trigger_${trigger.id}"),
+                )
+              }
+            }
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color =
+                if (nightModeStatus.isNightActive) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+            ) {
+              val stateText =
+                if (nightModeStatus.isNightActive) strings.autoNightActiveBadge
+                else strings.autoNightDayBadge
+              Text(
+                text = "$stateText • ${nightModeStatus.sunsetLabel} → ${nightModeStatus.sunriseLabel}",
+                style = MaterialTheme.typography.labelMedium,
+                color =
+                  if (nightModeStatus.isNightActive) MaterialTheme.colorScheme.onPrimaryContainer
+                  else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              )
+            }
           }
         }
       }

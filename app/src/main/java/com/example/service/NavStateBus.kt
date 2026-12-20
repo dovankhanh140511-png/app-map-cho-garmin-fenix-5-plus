@@ -13,7 +13,9 @@ import com.example.domain.model.HudSettings
 import com.example.domain.model.HudStyle
 import com.example.domain.model.ManeuverType
 import com.example.domain.model.NavTelemetry
+import com.example.domain.model.NightModeStatus
 import com.example.domain.model.SimScenario
+import com.example.domain.util.NightModeEvaluator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,6 +50,12 @@ object NavStateBus {
   private val _isLiveTrackingActive = MutableStateFlow(false)
   val isLiveTrackingActive: StateFlow<Boolean> = _isLiveTrackingActive.asStateFlow()
 
+  private val _nightModeStatus =
+    MutableStateFlow(
+      NightModeEvaluator.evaluate(_settings.value, _telemetry.value.latitude, _telemetry.value.longitude)
+    )
+  val nightModeStatus: StateFlow<NightModeStatus> = _nightModeStatus.asStateFlow()
+
   @Volatile private var lastTrackedBearing: Float? = null
   @Volatile var pendingContinueIntent: PendingIntent? = null
 
@@ -67,6 +75,10 @@ object NavStateBus {
       tripRepository = TripHistoryRepository(AppDatabase.getInstance(appCtx).tripHistoryDao())
       connectIqBridge = ConnectIqBridge(appCtx).apply {
         onWatchCommand = { cmd -> handleWatchCommand(cmd) }
+        onWatchConnected = { pushToWatch(forceImmediate = true) }
+      }
+      scope.launch(Dispatchers.IO) {
+        overpassEngine.initCache(appCtx.filesDir)
       }
       scope.launch {
         connectIqBridge.initialize()
@@ -74,14 +86,39 @@ object NavStateBus {
       scope.launch {
         settingsStore.settingsFlow.collect { loaded ->
           _settings.value = loaded
-          // Re-project simulated roads smoothly whenever zoom radius or settings change
+          refreshNightMode(forcePushIfChanged = false)
           val current = _telemetry.value
           if (current.isSimulated && current.activeScenario != null) {
-            applySimulatedScenario(current.activeScenario, loaded, current.distanceToTurnMeters, current.bearingDeg, current.speedKmh)
+            applySimulatedScenario(
+              current.activeScenario,
+              loaded,
+              current.distanceToTurnMeters,
+              current.bearingDeg,
+              current.speedKmh,
+            )
           }
         }
       }
       initialized = true
+    }
+  }
+
+  fun refreshNightMode(forcePushIfChanged: Boolean = true) {
+    val curSettings = _settings.value
+    val curTel = _telemetry.value
+    val prevNight = _nightModeStatus.value.isNightActive
+    val nextStatus = NightModeEvaluator.evaluate(curSettings, curTel.latitude, curTel.longitude)
+    _nightModeStatus.value = nextStatus
+    if (prevNight != nextStatus.isNightActive) {
+      connectIqBridge.logDiagnostic(
+        "SYS",
+        if (nextStatus.isNightActive) "Auto Night MIP ON (${nextStatus.sunsetLabel}–${nextStatus.sunriseLabel})"
+        else "Daylight MIP restored (${nextStatus.sunriseLabel})",
+        true,
+      )
+      if (forcePushIfChanged) {
+        pushToWatch(forceImmediate = true)
+      }
     }
   }
 
@@ -97,11 +134,19 @@ object NavStateBus {
     pendingContinueIntent = continueIntent
     val currentSettings = _settings.value
     val mapEnabled = currentSettings.showVectorMap && currentSettings.hudStyle != HudStyle.MINIMAL_HUD
+    val snapshot = _telemetry.value
+
+    // Hydrate from disk cache if RAM snapshot is still empty
+    var roadsSnapshot = if (mapEnabled) overpassEngine.getCachedRoadsSnapshot() else emptyList()
+    if (mapEnabled && roadsSnapshot.isEmpty()) {
+      roadsSnapshot = overpassEngine.tryHydrateFromDisk(snapshot.latitude, snapshot.longitude).orEmpty()
+    }
+
     _telemetry.update { cur ->
       val updatedRoads =
         if (mapEnabled) {
           VectorMapProjector.projectRoadsHeadingUp(
-            roads = overpassEngine.getCachedRoadsSnapshot(),
+            roads = roadsSnapshot,
             centerLat = cur.latitude,
             centerLon = cur.longitude,
             bearingDeg = cur.bearingDeg,
@@ -128,7 +173,54 @@ object NavStateBus {
         timestampMs = System.currentTimeMillis(),
       )
     }
-    pushToWatch()
+    pushToWatch(forceImmediate = true)
+
+    if (mapEnabled && overpassEngine.needsRefresh(_telemetry.value.latitude, _telemetry.value.longitude)) {
+      scope.launch(Dispatchers.IO) {
+        val latest = _telemetry.value
+        val fetched =
+          overpassEngine.getRoadsNear(latest.latitude, latest.longitude, fetchRadiusMeters = 450).getOrNull()
+        if (fetched != null && fetched.isNotEmpty()) {
+          val curTel = _telemetry.value
+          val freshProjected =
+            VectorMapProjector.projectRoadsHeadingUp(
+              roads = fetched,
+              centerLat = curTel.latitude,
+              centerLon = curTel.longitude,
+              bearingDeg = curTel.bearingDeg,
+              radiusMeters = currentSettings.mapZoomRadiusMeters,
+              maneuver = curTel.maneuver,
+              distanceToTurnMeters = curTel.distanceToTurnMeters,
+              targetStreetName = curTel.streetName,
+              includeFallbackGuidance = true,
+            )
+          _telemetry.update { it.copy(vectorRoads = freshProjected, timestampMs = System.currentTimeMillis()) }
+          pushToWatch(forceImmediate = true)
+        }
+      }
+    }
+  }
+
+  fun prewarmLocation(lat: Double, lon: Double) {
+    val cur = _telemetry.value
+    if (cur.isSimulated && cur.latitude == 10.7745 && cur.longitude == 106.7034) {
+      _telemetry.update { it.copy(latitude = lat, longitude = lon) }
+    }
+    refreshNightMode(forcePushIfChanged = false)
+    val currentSettings = _settings.value
+    if (!currentSettings.showVectorMap) return
+    scope.launch(Dispatchers.IO) {
+      val diskHit = overpassEngine.tryHydrateFromDisk(lat, lon)
+      if (diskHit != null && diskHit.isNotEmpty()) {
+        connectIqBridge.logDiagnostic("MAP", "Disk cache ready (${diskHit.size} roads)", true)
+      }
+      if (overpassEngine.needsRefresh(lat, lon)) {
+        val fetched = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = 450).getOrNull()
+        if (fetched != null && fetched.isNotEmpty()) {
+          connectIqBridge.logDiagnostic("MAP", "Prewarmed ${fetched.size} OSM roads", true)
+        }
+      }
+    }
   }
 
   fun updateGpsAndRoads(
@@ -143,8 +235,12 @@ object NavStateBus {
       val radius = currentSettings.mapZoomRadiusMeters
       val snapshotTelemetry = _telemetry.value
 
-      // 1. Immediately project cached roads + live maneuver guidance in < 1ms with ZERO network lag
-      val cachedRoads = if (mapEnabled) overpassEngine.getCachedRoadsSnapshot() else emptyList()
+      // 1. Immediately check RAM cache -> Disk cache -> instant projection (< 5ms, 0 network lag)
+      var cachedRoads = if (mapEnabled) overpassEngine.getCachedRoadsSnapshot() else emptyList()
+      if (mapEnabled && cachedRoads.isEmpty()) {
+        cachedRoads = overpassEngine.tryHydrateFromDisk(lat, lon).orEmpty()
+      }
+
       val immediateProjected =
         if (mapEnabled) {
           VectorMapProjector.projectRoadsHeadingUp(
@@ -163,6 +259,7 @@ object NavStateBus {
         }
 
       val prevBearing = lastTrackedBearing
+      val deltaBearing = if (prevBearing != null) abs(signedAngleDelta(prevBearing, bearingDeg)) else 0f
       val yaw =
         if (prevBearing != null) (signedAngleDelta(prevBearing, bearingDeg) * 1.4f).coerceIn(-45f, 45f)
         else 0f
@@ -181,11 +278,12 @@ object NavStateBus {
           timestampMs = System.currentTimeMillis(),
         )
       }
-      pushToWatch()
+      refreshNightMode(forcePushIfChanged = false)
+      pushToWatch(forceImmediate = deltaBearing >= 8f)
 
-      // 2. Refresh Overpass roads asynchronously in background if enabled & cache stale (never blocks BLE!)
+      // 2. Refresh Overpass roads asynchronously in background if cache stale
       if (mapEnabled && overpassEngine.needsRefresh(lat, lon)) {
-        val fetched = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = radius + 220).getOrNull()
+        val fetched = overpassEngine.getRoadsNear(lat, lon, fetchRadiusMeters = 450).getOrNull()
         if (fetched != null && fetched.isNotEmpty()) {
           val latest = _telemetry.value
           val freshProjected =
@@ -203,11 +301,13 @@ object NavStateBus {
           _telemetry.update { cur ->
             cur.copy(vectorRoads = freshProjected, timestampMs = System.currentTimeMillis())
           }
-          pushToWatch()
+          pushToWatch(forceImmediate = true)
         }
       }
     }
   }
+
+  private fun abs(v: Float): Float = if (v < 0f) -v else v
 
   fun setLiveTrackingActive(active: Boolean) {
     _isLiveTrackingActive.value = active
@@ -217,7 +317,7 @@ object NavStateBus {
     val s = _settings.value
     val next = createInitialSimTelemetry(scenario, s)
     _telemetry.value = next
-    pushToWatch()
+    pushToWatch(forceImmediate = true)
   }
 
   fun stepSimulationTick() {
@@ -247,9 +347,10 @@ object NavStateBus {
     pushToWatch()
   }
 
-  fun pushToWatch() {
+  fun pushToWatch(forceImmediate: Boolean = false) {
     if (!initialized) return
-    connectIqBridge.sendTelemetryPacket(_telemetry.value, _settings.value)
+    val effectiveSettings = NightModeEvaluator.effectiveSettings(_settings.value, _nightModeStatus.value)
+    connectIqBridge.sendTelemetryPacket(_telemetry.value, effectiveSettings, forceImmediate)
   }
 
   fun launchWatchApp() {
@@ -290,7 +391,7 @@ object NavStateBus {
               }
             cur.copy(mapZoomRadiusMeters = nextRadius)
           }
-          pushToWatch()
+          pushToWatch(forceImmediate = true)
         }
       }
       "cycle_hud" -> {
@@ -299,7 +400,7 @@ object NavStateBus {
             val nextStyle = HudStyle.fromId((cur.hudStyle.id + 1) % HudStyle.entries.size)
             cur.copy(hudStyle = nextStyle)
           }
-          pushToWatch()
+          pushToWatch(forceImmediate = true)
         }
       }
     }

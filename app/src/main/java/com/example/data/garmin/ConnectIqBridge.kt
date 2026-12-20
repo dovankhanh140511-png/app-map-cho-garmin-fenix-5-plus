@@ -11,6 +11,7 @@ import com.example.domain.model.ConnectionStatus
 import com.example.domain.model.HudSettings
 import com.example.domain.model.NavTelemetry
 import com.example.domain.model.PacketLogEntry
+import com.example.domain.model.VectorSegment
 import com.example.domain.model.WatchStatus
 import com.example.domain.util.HudPacketCodec
 import com.garmin.android.connectiq.ConnectIQ
@@ -29,13 +30,15 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 class ConnectIqBridge(private val appContext: Context) {
   companion object {
     // Must match garmin_app/manifest.xml id
     const val WATCH_APP_ID = "a7f3c9105b424e8a9c1d7e4b2a10f501"
     const val WATCH_APP_ID_HYPHEN = "a7f3c910-5b42-4e8a-9c1d-7e4b2a10f501"
-    private const val DISCOVERY_THROTTLE_MS = 2500L
+    private const val DISCOVERY_THROTTLE_MS = 850L
+    private const val TX_STALE_TIMEOUT_MS = 1500L
   }
 
   private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -53,9 +56,11 @@ class ConnectIqBridge(private val appContext: Context) {
   @Volatile private var txStartedAtMs: Long = 0L
   @Volatile private var pendingTx: Pair<NavTelemetry, HudSettings>? = null
   @Volatile private var lastSentSemanticKey: String = ""
-  @Volatile private var lastSentRoadsHash: Int = 0
+  @Volatile private var lastSentRoadsQuantizedHash: Int = 0
+  @Volatile private var lastSentSettingsHash: Int = 0
   @Volatile private var lastSentAtMs: Long = 0L
   @Volatile private var packetsSinceRoadSync: Int = 0
+  @Volatile private var packetsSinceSettingsSync: Int = 0
   @Volatile private var lastDiscoveryMs: Long = 0L
 
   private val logCounter = AtomicLong(1L)
@@ -68,6 +73,7 @@ class ConnectIqBridge(private val appContext: Context) {
   val logs: StateFlow<List<PacketLogEntry>> = _logs.asStateFlow()
 
   var onWatchCommand: ((String) -> Unit)? = null
+  var onWatchConnected: (() -> Unit)? = null
 
   fun hasBluetoothPermission(): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -95,11 +101,10 @@ class ConnectIqBridge(private val appContext: Context) {
     _watchStatus.update {
       it.copy(
         connectionStatus = ConnectionStatus.SEARCHING,
-        lastAckSummary = "Đang khởi tạo Garmin Connect IQ...",
+        lastAckSummary = "Đang kết nối nhanh Garmin Connect IQ...",
       )
     }
 
-    // Initialize ConnectIQ on main looper without blocking caller, with safety timeout guard
     mainHandler.post {
       try {
         val iq = ConnectIQ.getInstance(appContext, ConnectIQ.IQConnectType.WIRELESS)
@@ -150,7 +155,6 @@ class ConnectIqBridge(private val appContext: Context) {
             }
           },
         )
-        // Safety fallback if GCM hangs without calling onSdkReady or onInitializeError
         mainHandler.postDelayed({
           if (isInitializing.compareAndSet(true, false) && !isSdkReady) {
             _watchStatus.update {
@@ -161,7 +165,7 @@ class ConnectIqBridge(private val appContext: Context) {
             }
             logDiagnostic("SYS", "Garmin Connect init timed out — falling back to Preview", false)
           }
-        }, 6000L)
+        }, 4500L)
       } catch (t: Throwable) {
         isInitializing.set(false)
         isSdkReady = false
@@ -223,6 +227,7 @@ class ConnectIqBridge(private val appContext: Context) {
           val connected =
             connectedList.any { it.deviceIdentifier == fenix.deviceIdentifier } ||
               queriedStatus == IQDevice.IQDeviceStatus.CONNECTED
+          val wasConnected = isDeviceConnected
           isDeviceConnected = connected
 
           _watchStatus.update {
@@ -245,6 +250,10 @@ class ConnectIqBridge(private val appContext: Context) {
             registerListeners(iq, fenix)
           }
           probeWatchApp(iq, fenix, WATCH_APP_ID, tryHyphenFallback = true)
+          if (connected && !wasConnected) {
+            resetTxCaches()
+            onWatchConnected?.invoke()
+          }
         } else {
           isDeviceConnected = false
           _watchStatus.update {
@@ -286,6 +295,10 @@ class ConnectIqBridge(private val appContext: Context) {
                 "Watch app resolved: id=$appId status=${app.status.name} v=${app.version()}",
                 installed,
               )
+              if (installed && isDeviceConnected) {
+                resetTxCaches()
+                onWatchConnected?.invoke()
+              }
             }
           }
 
@@ -328,9 +341,9 @@ class ConnectIqBridge(private val appContext: Context) {
         }
         logDiagnostic("BLE", "Watch state -> ${newStatus.name}", isConn)
         if (isConn) {
-          lastSentRoadsHash = 0
-          lastSentSemanticKey = ""
+          resetTxCaches()
           ioScope.launch { probeWatchApp(iq, dev, WATCH_APP_ID, tryHyphenFallback = true) }
+          onWatchConnected?.invoke()
         }
       }
 
@@ -408,7 +421,7 @@ class ConnectIqBridge(private val appContext: Context) {
     }
   }
 
-  fun sendTelemetryPacket(telemetry: NavTelemetry, settings: HudSettings) {
+  fun sendTelemetryPacket(telemetry: NavTelemetry, settings: HudSettings, forceImmediate: Boolean = false) {
     val iq = connectIQ
     val device = activeDevice
     val watchConnected =
@@ -417,17 +430,16 @@ class ConnectIqBridge(private val appContext: Context) {
     if (iq != null && isSdkReady && watchConnected) {
       val targetDevice = device ?: return
       val now = System.currentTimeMillis()
-      // Reset stale TX lock if Garmin Connect Mobile drops an ACK for > 2.5s
-      if (isTxInFlight.get() && (now - txStartedAtMs) < 2500L) {
+      if (isTxInFlight.get() && (now - txStartedAtMs) < TX_STALE_TIMEOUT_MS) {
         pendingTx = telemetry to settings
         return
       }
-      dispatchBleTelemetry(iq, targetDevice, telemetry, settings)
+      dispatchBleTelemetry(iq, targetDevice, telemetry, settings, forceImmediate)
       return
     }
 
     // Studio Preview / local virtual transport loop
-    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings, includeRoads = true)
+    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings, includeRoads = true, includeSettings = true)
     val speedDisp = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
     val summary =
       "${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
@@ -450,31 +462,61 @@ class ConnectIqBridge(private val appContext: Context) {
     )
   }
 
+  private fun quantizeRoadsHash(roads: List<VectorSegment>): Int {
+    if (roads.isEmpty()) return 0
+    var h = 17
+    for (s in roads) {
+      h = 31 * h + (s.x1 / 2)
+      h = 31 * h + (s.y1 / 2)
+      h = 31 * h + (s.x2 / 2)
+      h = 31 * h + (s.y2 / 2)
+      h = 31 * h + (if (s.isPrimary) 1 else 0)
+    }
+    return h
+  }
+
   private fun dispatchBleTelemetry(
     iq: ConnectIQ,
     targetDevice: IQDevice,
     telemetry: NavTelemetry,
     settings: HudSettings,
+    forceImmediate: Boolean = false,
   ) {
     val now = System.currentTimeMillis()
-    val roadsHash = telemetry.vectorRoads.hashCode()
+    val quantizedRoadsHash = quantizeRoadsHash(telemetry.vectorRoads)
+    val settingsHash = settings.hashCode()
+    val headingBucket = (((telemetry.bearingDeg.roundToInt() % 360) + 360) % 360) / 5
     val semanticKey =
-      "${telemetry.maneuver.code}|${telemetry.distanceToTurnMeters}|${telemetry.streetName}|${telemetry.speedKmh}|${settings.hudStyle.id}|${settings.colorTheme.id}|${settings.textPreset.id}|${settings.showVectorMap}|${settings.showSpeed}|$roadsHash"
+      "${telemetry.maneuver.code}|${telemetry.distanceToTurnMeters}|${telemetry.streetName}|${telemetry.speedKmh}|$headingBucket|$settingsHash|$quantizedRoadsHash"
 
-    // Skip identical packets within 4s to save BLE radio battery
-    if (semanticKey == lastSentSemanticKey && (now - lastSentAtMs) < 4000L) {
+    // Skip identical packets when stationary for up to 6s to save BLE radio battery
+    if (!forceImmediate && semanticKey == lastSentSemanticKey && (now - lastSentAtMs) < 6000L) {
       return
     }
 
     val includeRoads =
-      (roadsHash != lastSentRoadsHash) ||
-        (packetsSinceRoadSync >= 6) ||
-        (telemetry.vectorRoads.isNotEmpty() && lastSentRoadsHash == 0)
+      forceImmediate ||
+        (quantizedRoadsHash != lastSentRoadsQuantizedHash) ||
+        (packetsSinceRoadSync >= 10) ||
+        (telemetry.vectorRoads.isNotEmpty() && lastSentRoadsQuantizedHash == 0)
 
-    val encoded = HudPacketCodec.buildWatchPayload(telemetry, settings, includeRoads = includeRoads)
+    val includeSettings =
+      forceImmediate ||
+        (lastSentAtMs == 0L) ||
+        (settingsHash != lastSentSettingsHash) ||
+        (packetsSinceSettingsSync >= 12)
+
+    val encoded =
+      HudPacketCodec.buildWatchPayload(
+        telemetry = telemetry,
+        settings = settings,
+        includeRoads = includeRoads,
+        includeSettings = includeSettings,
+      )
     val speedDisp = HudPacketCodec.convertSpeed(telemetry.speedKmh, settings.speedUnit)
+    val modeTag = if (includeRoads) "VEC" else "DLT"
     val summary =
-      "${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
+      "$modeTag ${telemetry.maneuver.name} ${encoded.payload["dt"]} | ${encoded.payload["st"]} | ${speedDisp}${if (settings.speedUnit.id == 0) "km/h" else "mph"}"
 
     isTxInFlight.set(true)
     txStartedAtMs = now
@@ -487,10 +529,16 @@ class ConnectIqBridge(private val appContext: Context) {
             lastSentSemanticKey = semanticKey
             lastSentAtMs = System.currentTimeMillis()
             if (includeRoads) {
-              lastSentRoadsHash = roadsHash
+              lastSentRoadsQuantizedHash = quantizedRoadsHash
               packetsSinceRoadSync = 0
             } else {
               packetsSinceRoadSync++
+            }
+            if (includeSettings) {
+              lastSentSettingsHash = settingsHash
+              packetsSinceSettingsSync = 0
+            } else {
+              packetsSinceSettingsSync++
             }
           }
           _watchStatus.update {
@@ -498,7 +546,7 @@ class ConnectIqBridge(private val appContext: Context) {
               packetsSent = it.packetsSent + 1,
               lastHeartbeatText = nowStr(),
               lastAckSummary =
-                if (ok) "BLE ACK (${encoded.estimatedBytes}B)"
+                if (ok) "BLE $modeTag (${encoded.estimatedBytes}B)"
                 else "BLE ${status.name} — hãy mở app fēnix HUD trên đồng hồ",
             )
           }
@@ -529,6 +577,15 @@ class ConnectIqBridge(private val appContext: Context) {
         )
       }
     }
+  }
+
+  private fun resetTxCaches() {
+    lastSentRoadsQuantizedHash = 0
+    lastSentSettingsHash = 0
+    lastSentSemanticKey = ""
+    lastSentAtMs = 0L
+    packetsSinceRoadSync = 0
+    packetsSinceSettingsSync = 0
   }
 
   fun sendPing() {
@@ -623,8 +680,7 @@ class ConnectIqBridge(private val appContext: Context) {
     isDiscovering.set(false)
     isTxInFlight.set(false)
     pendingTx = null
-    lastSentRoadsHash = 0
-    lastSentSemanticKey = ""
+    resetTxCaches()
     isSdkReady = false
     isDeviceConnected = false
     registeredDeviceId = -1L
